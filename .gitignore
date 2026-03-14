@@ -40,6 +40,14 @@ node_modules/
 propmt.md
 VERSSCRIPT_AI_CONTEXT.md
 
+#installer files
+installer/*.exe
+installer/*.cpp
+installer/*.bat
+installer/*.sh
+installer/*.zip
+installer/*.manifest
+
 
 # VSIX packages
 *.vsix
