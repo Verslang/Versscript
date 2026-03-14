@@ -42,19 +42,21 @@ jobs:
 
       - name: Package
         run: |
-          mkdir versscript-windows-x64
-          cp build/verss.exe versscript-windows-x64/
-          mkdir -p versscript-windows-x64/modules
+          New-Item -ItemType Directory -Force -Path versscript-windows-x64 | Out-Null
+          Copy-Item build/verss.exe versscript-windows-x64/
+          New-Item -ItemType Directory -Force -Path versscript-windows-x64/modules | Out-Null
           if (Test-Path src/vsnativemodules) {
-            cp src/vsnativemodules/* versscript-windows-x64/modules/ -Recurse
+            Copy-Item src/vsnativemodules/* versscript-windows-x64/modules/ -Recurse
           }
           if (Test-Path examples) {
-            cp -Recurse examples versscript-windows-x64/examples
+            Copy-Item -Recurse examples versscript-windows-x64/examples
           }
           if (Test-Path docs) {
-            cp -Recurse docs versscript-windows-x64/docs
+            Copy-Item -Recurse docs versscript-windows-x64/docs
           }
-          cp installer/install-windows2.bat versscript-windows-x64/install.bat
+          if (Test-Path installer/install-windows2.bat) {
+            Copy-Item installer/install-windows2.bat versscript-windows-x64/install.bat
+          }
           Compress-Archive -Path versscript-windows-x64 -DestinationPath versscript-windows-x64.zip
 
       - uses: actions/upload-artifact@v4

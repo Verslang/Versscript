@@ -41,22 +41,16 @@ node_modules/
 propmt.md
 VERSSCRIPT_AI_CONTEXT.md
 
-#installer files
+#installer build artifacts
 installer/*.exe
 installer/*.cpp
 installer/*.zip
 installer/*.manifest
+installer/*.obj
+installer/*.res
+installer/*.rc
 
-# Keep installer scripts tracked
-!installer/install-linux.sh
-!installer/install-mac.sh
-!installer/install-windows2.bat
-!installer/uninstall-windows.bat
-!installer/build-installer.bat
-installer/
-!installer/install-linux.sh
-!installer/install-mac.sh
-!installer/VersscriptSetup.exe
+#.github (keep workflows tracked)
 
 # VSIX packages
 *.vsix
