@@ -31,6 +31,9 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#define _popen popen
+#define _pclose pclose
 #endif
 
 namespace versscript {
@@ -2431,10 +2434,19 @@ void ModuleLoader::registerFileModule(std::shared_ptr<Environment> env) {
         [](std::vector<ValuePtr> args) -> ValuePtr {
             if (args.empty()) return Value::makeInt(0);
             try {
-                auto ftime = std::filesystem::last_write_time(args[0]->toString());
+                auto path = args[0]->toString();
+#ifdef _WIN32
+                auto ftime = std::filesystem::last_write_time(path);
                 auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
                     std::chrono::clock_cast<std::chrono::system_clock>(ftime));
                 return Value::makeInt(sctp.time_since_epoch().count());
+#else
+                struct stat st;
+                if (stat(path.c_str(), &st) == 0) {
+                    return Value::makeInt(static_cast<int64_t>(st.st_mtime));
+                }
+                return Value::makeInt(0);
+#endif
             } catch (...) { return Value::makeInt(0); }
         });
     

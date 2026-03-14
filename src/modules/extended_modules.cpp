@@ -35,6 +35,9 @@
 #else
 #include <unistd.h>
 #include <sys/utsname.h>
+#define _popen popen
+#define _pclose pclose
+#define _putenv_s(name, value) setenv(name, value, 1)
 #endif
 
 namespace versscript {

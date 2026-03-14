@@ -22,6 +22,12 @@
 #include "lexer/lexer.h"
 #include "parser/parser.h"
 
+#ifndef _WIN32
+#define _popen popen
+#define _pclose pclose
+#define _putenv_s(name, value) setenv(name, value, 1)
+#endif
+
 namespace versscript {
 
 void Builtins::defineFunc(std::shared_ptr<Environment> env, const std::string& name, NativeFunction fn) {

@@ -50,6 +50,8 @@ set(VERSSCRIPT_SOURCES
     src/instances/instance_manager.cpp
     src/compiler/compiler.h
     src/compiler/compiler.cpp
+    src/debugger/debugger.h
+    src/debugger/debugger.cpp
 )
 
 # Main executable
