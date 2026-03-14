@@ -61,5 +61,8 @@ cmake-build/
 #don't track docs site 
 docs-site/
 
+# versOS files
+versOS/
+
 # VSIX packages
 *.vsix
