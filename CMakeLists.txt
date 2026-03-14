@@ -61,8 +61,16 @@ target_link_libraries(verss PRIVATE Threads::Threads ${PLATFORM_LIBS})
 
 # Install
 install(TARGETS verss DESTINATION bin)
+install(DIRECTORY src/vsnativemodules/ DESTINATION bin/vsnativemodules)
 install(DIRECTORY examples/ DESTINATION share/versscript/examples)
 install(DIRECTORY docs/ DESTINATION share/versscript/docs)
+
+# Copy native modules next to executable for dev builds
+add_custom_command(TARGET verss POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_SOURCE_DIR}/src/vsnativemodules"
+    "$<TARGET_FILE_DIR:verss>/vsnativemodules"
+)
 
 # CPack installer
 set(CPACK_PACKAGE_NAME "Versscript")

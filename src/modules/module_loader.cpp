@@ -229,6 +229,7 @@ ValuePtr ModuleLoader::loadModule(const std::string& name, std::shared_ptr<Envir
         "ram", "memory",
         "css", "js", "javascript", "cpp", "native",
         "obfuscate", "obf",
+        "compiler", "lexer", "parser", "codegen", "language",
     };
     
     if (builtinModules.count(name)) {
@@ -247,6 +248,12 @@ ValuePtr ModuleLoader::loadModule(const std::string& name, std::shared_ptr<Envir
 
 ValuePtr ModuleLoader::loadNativeModule(const std::string& name, std::shared_ptr<Environment> env) {
     namespace fs = std::filesystem;
+    
+    // Only accept bare module names (no path separators or traversals)
+    if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
+        name.find("..") != std::string::npos) {
+        return nullptr;
+    }
     
     // Native .vs modules are shipped alongside the verss executable
     // Search order:

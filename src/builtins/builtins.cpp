@@ -786,7 +786,21 @@ void Builtins::registerString(std::shared_ptr<Environment> env, Runtime* rt) {
             while ((int)s.size() < targetLen) s = pad + s;
             return Value::makeString(s);
         }},
+        {"padStart", [](std::vector<ValuePtr> args) -> ValuePtr {
+            std::string s = args[0]->toString();
+            int targetLen = (int)args[1]->toInt();
+            char pad = args.size() > 2 ? args[2]->toString()[0] : ' ';
+            while ((int)s.size() < targetLen) s = pad + s;
+            return Value::makeString(s);
+        }},
         {"padRight", [](std::vector<ValuePtr> args) -> ValuePtr {
+            std::string s = args[0]->toString();
+            int targetLen = (int)args[1]->toInt();
+            char pad = args.size() > 2 ? args[2]->toString()[0] : ' ';
+            while ((int)s.size() < targetLen) s += pad;
+            return Value::makeString(s);
+        }},
+        {"padEnd", [](std::vector<ValuePtr> args) -> ValuePtr {
             std::string s = args[0]->toString();
             int targetLen = (int)args[1]->toInt();
             char pad = args.size() > 2 ? args[2]->toString()[0] : ' ';
@@ -2373,8 +2387,19 @@ void Builtins::registerModuleSystem(std::shared_ptr<Environment> env, Runtime* r
         // Check file extension
         if (!std::filesystem::exists(path)) {
             std::string tryVs = path + ".vs";
-            if (std::filesystem::exists(tryVs)) path = tryVs;
-            else throw std::runtime_error("Module not found: " + path);
+            if (std::filesystem::exists(tryVs)) {
+                path = tryVs;
+            } else {
+                // Try loading as a native module for bare names (e.g., require("compiler"))
+                std::string origName = args[0]->toString();
+                if (origName.find('/') == std::string::npos && 
+                    origName.find('\\') == std::string::npos &&
+                    origName.find('.') == std::string::npos) {
+                    auto nativeMod = rt->modules().loadNativeModule(origName, rt->globalEnv());
+                    if (nativeMod) return nativeMod;
+                }
+                throw std::runtime_error("Module not found: " + path);
+            }
         }
         
         // Read and execute file
@@ -2407,7 +2432,12 @@ void Builtins::registerModuleSystem(std::shared_ptr<Environment> env, Runtime* r
         auto tokens = modLexer.tokenize();
         Parser modParser(tokens, path);
         auto ast = modParser.parse();
+        
+        // Save and set __scriptPath__ so nested require() resolves relative to this module
+        std::string savedScriptPath = rt->getSetting("__scriptPath__");
+        rt->setSetting("__scriptPath__", path);
         rt->eval(ast, moduleEnv);
+        rt->setSetting("__scriptPath__", savedScriptPath);
         
         // Return module.exports (allows module.exports = value pattern)
         auto finalModule = moduleEnv->get("module");

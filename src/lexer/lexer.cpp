@@ -108,12 +108,26 @@ void Lexer::skipWhitespace() {
 }
 
 bool Lexer::matchComment() {
-    if (commentPrefix_.empty()) return false;
-    for (size_t i = 0; i < commentPrefix_.size(); i++) {
-        if (pos_ + i >= source_.size() || source_[pos_ + i] != commentPrefix_[i])
-            return false;
+    // Check line comment prefix
+    if (!commentPrefix_.empty()) {
+        bool match = true;
+        for (size_t i = 0; i < commentPrefix_.size(); i++) {
+            if (pos_ + i >= source_.size() || source_[pos_ + i] != commentPrefix_[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
     }
-    return true;
+    // Check block comment start
+    if (!blockCommentStart_.empty()) {
+        for (size_t i = 0; i < blockCommentStart_.size(); i++) {
+            if (pos_ + i >= source_.size() || source_[pos_ + i] != blockCommentStart_[i])
+                return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 void Lexer::skipComment() {
