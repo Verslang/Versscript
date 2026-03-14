@@ -1,5 +1,0 @@
-D:/01. Leonard/Downloads/Versscript/cmake-build/CMakeFiles/verss.dir
-D:/01. Leonard/Downloads/Versscript/cmake-build/CMakeFiles/PACKAGE.dir
-D:/01. Leonard/Downloads/Versscript/cmake-build/CMakeFiles/INSTALL.dir
-D:/01. Leonard/Downloads/Versscript/cmake-build/CMakeFiles/ALL_BUILD.dir
-D:/01. Leonard/Downloads/Versscript/cmake-build/CMakeFiles/ZERO_CHECK.dir
