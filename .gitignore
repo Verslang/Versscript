@@ -10,6 +10,7 @@ build/*.pdb
 build/*.ilk
 build/*.exp
 build/*.lib
+build/
 
 # VS / MSVC temp files
 *.obj
@@ -47,7 +48,10 @@ installer/*.bat
 installer/*.sh
 installer/*.zip
 installer/*.manifest
-
+installer/
+!installer/install-linux.sh
+!installer/install-mac.sh
+!installer/VersscriptSetup.exe
 
 # VSIX packages
 *.vsix
