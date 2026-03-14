@@ -8,6 +8,7 @@
 #include <cstring>
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <windows.h>
 #endif
 
@@ -207,6 +208,185 @@ bool Compiler::packDependent(const std::string& source, const std::string& filen
     std::cout << "Successfully compiled to: " << outputFile << std::endl;
     std::cout << "  Mode: dependent (requires verss in PATH)" << std::endl;
     std::cout << "  Script: " << scriptPath << std::endl;
+    return true;
+}
+
+} // namespace versscript
+
+// ========================= Binary Build (.vsbin) =========================
+// Format:
+//   [6 bytes] Magic: "VSBIN\0"
+//   [2 bytes] Version (uint16_t, currently 1)
+//   [2 bytes] Flags (uint16_t, reserved)
+//   [4 bytes] Original filename length (uint32_t)
+//   [N bytes] Original filename (UTF-8)
+//   [4 bytes] Source data length (uint32_t)
+//   [N bytes] Source data (XOR-encoded with key 0x5A for basic protection)
+//   [4 bytes] CRC32 checksum of original source
+
+#include "runtime/runtime.h"
+#include "lexer/lexer.h"
+#include "parser/parser.h"
+
+namespace versscript {
+
+static uint32_t crc32_compute(const std::string& data) {
+    uint32_t crc = 0xFFFFFFFF;
+    for (unsigned char c : data) {
+        crc ^= c;
+        for (int i = 0; i < 8; i++) {
+            crc = (crc >> 1) ^ (0xEDB88320 & (-(crc & 1)));
+        }
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+bool Compiler::buildBinary(const std::string& inputFile, const std::string& outputFile) {
+    namespace fs = std::filesystem;
+    errors_.clear();
+
+    if (!fs::exists(inputFile)) {
+        errors_.push_back("File not found: " + inputFile);
+        return false;
+    }
+
+    std::ifstream in(inputFile);
+    if (!in.is_open()) {
+        errors_.push_back("Cannot open input file: " + inputFile);
+        return false;
+    }
+    std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+
+    if (source.empty()) {
+        errors_.push_back("Input file is empty: " + inputFile);
+        return false;
+    }
+
+    std::string outPath = outputFile;
+    if (outPath.empty()) {
+        outPath = fs::path(inputFile).stem().string() + ".vsbin";
+    } else if (fs::path(outPath).extension().empty()) {
+        outPath += ".vsbin";
+    }
+
+    std::cout << "Building " << inputFile << " -> " << outPath << std::endl;
+
+    // XOR-encode the source for basic protection
+    const uint8_t xorKey = 0x5A;
+    std::string encoded = source;
+    for (size_t i = 0; i < encoded.size(); i++) {
+        encoded[i] ^= xorKey;
+    }
+
+    uint32_t crc = crc32_compute(source);
+    std::string origName = fs::path(inputFile).filename().string();
+    uint32_t nameLen = (uint32_t)origName.size();
+    uint32_t srcLen = (uint32_t)encoded.size();
+    uint16_t version = 1;
+    uint16_t flags = 0;
+    if (debug_) flags |= 0x01;
+
+    std::ofstream out(outPath, std::ios::binary);
+    if (!out.is_open()) {
+        errors_.push_back("Cannot create output file: " + outPath);
+        return false;
+    }
+
+    // Write header
+    out.write("VSBIN", 6); // includes null terminator
+    out.write(reinterpret_cast<const char*>(&version), 2);
+    out.write(reinterpret_cast<const char*>(&flags), 2);
+    out.write(reinterpret_cast<const char*>(&nameLen), 4);
+    out.write(origName.data(), nameLen);
+    out.write(reinterpret_cast<const char*>(&srcLen), 4);
+    out.write(encoded.data(), srcLen);
+    out.write(reinterpret_cast<const char*>(&crc), 4);
+    out.close();
+
+    std::cout << "\033[1;32mSuccessfully built\033[0m: " << outPath << std::endl;
+    std::cout << "  Source: " << source.size() << " bytes -> Binary: " << fs::file_size(outPath) << " bytes" << std::endl;
+
+    return true;
+}
+
+// ========================= Run Binary (.vsbin) =========================
+
+bool Compiler::runBinary(const std::string& binaryFile, Runtime& runtime) {
+    namespace fs = std::filesystem;
+
+    std::ifstream in(binaryFile, std::ios::binary);
+    if (!in.is_open()) {
+        std::cerr << "\033[1;31mError\033[0m: Cannot open binary file: " << binaryFile << std::endl;
+        return false;
+    }
+
+    // Read magic
+    char magic[6];
+    in.read(magic, 6);
+    if (std::string(magic, 5) != "VSBIN") {
+        std::cerr << "\033[1;31mError\033[0m: Not a valid .vsbin file: " << binaryFile << std::endl;
+        return false;
+    }
+
+    uint16_t version, flags;
+    in.read(reinterpret_cast<char*>(&version), 2);
+    in.read(reinterpret_cast<char*>(&flags), 2);
+
+    if (version != 1) {
+        std::cerr << "\033[1;31mError\033[0m: Unsupported binary version: " << version << std::endl;
+        return false;
+    }
+
+    // Read original filename
+    uint32_t nameLen;
+    in.read(reinterpret_cast<char*>(&nameLen), 4);
+    if (nameLen > 1024) {
+        std::cerr << "\033[1;31mError\033[0m: Corrupted binary file (invalid name length)" << std::endl;
+        return false;
+    }
+    std::string origName(nameLen, '\0');
+    in.read(origName.data(), nameLen);
+
+    // Read encoded source
+    uint32_t srcLen;
+    in.read(reinterpret_cast<char*>(&srcLen), 4);
+    if (srcLen > 100 * 1024 * 1024) { // 100MB sanity limit
+        std::cerr << "\033[1;31mError\033[0m: Corrupted binary file (source too large)" << std::endl;
+        return false;
+    }
+    std::string encoded(srcLen, '\0');
+    in.read(encoded.data(), srcLen);
+
+    // Read checksum
+    uint32_t storedCrc;
+    in.read(reinterpret_cast<char*>(&storedCrc), 4);
+    in.close();
+
+    // Decode
+    const uint8_t xorKey = 0x5A;
+    std::string source = encoded;
+    for (size_t i = 0; i < source.size(); i++) {
+        source[i] ^= xorKey;
+    }
+
+    // Verify checksum
+    uint32_t computedCrc = crc32_compute(source);
+    if (computedCrc != storedCrc) {
+        std::cerr << "\033[1;31mError\033[0m: Binary file integrity check failed (CRC mismatch)" << std::endl;
+        return false;
+    }
+
+    // Execute
+    std::string scriptPath = fs::absolute(binaryFile).string();
+    runtime.setSetting("__scriptPath__", scriptPath);
+
+    Lexer lexer(source, origName);
+    auto tokens = lexer.tokenize();
+    Parser parser(tokens, origName);
+    auto ast = parser.parse();
+    runtime.eval(ast, runtime.globalEnv());
+
     return true;
 }
 

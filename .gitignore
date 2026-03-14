@@ -52,5 +52,9 @@ installer/*.rc
 
 #.github (keep workflows tracked)
 
+#icons
+/vscode-extension/icons/
+
+
 # VSIX packages
 *.vsix

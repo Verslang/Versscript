@@ -481,7 +481,12 @@ ValuePtr Runtime::eval(ASTNodePtr node, std::shared_ptr<Environment> env) {
         
         case NodeType::THROW_STATEMENT: {
             ValuePtr val = eval(node->left, env);
-            throw std::runtime_error(val->toString());
+            std::string msg = val->toString();
+            // Notify debugger of exception (uncaught at this point — may be caught by try/catch above)
+            if (debugger_ && debugger_->isActive()) {
+                debugger_->onException(msg, node->token.filename, node->token.line, false);
+            }
+            throw std::runtime_error(msg);
         }
         
         case NodeType::FUNCTION_DECLARATION:
@@ -778,6 +783,10 @@ ValuePtr Runtime::evalTryCatch(ASTNodePtr node, std::shared_ptr<Environment> env
     try {
         return eval(node->body, env);
     } catch (const std::exception& e) {
+        // Notify debugger of caught exception
+        if (debugger_ && debugger_->isActive()) {
+            debugger_->onException(e.what(), node->token.filename, node->token.line, true);
+        }
         if (node->elseBranch) {
             auto catchEnv = env->createChild();
             if (!node->catchVar.empty()) {

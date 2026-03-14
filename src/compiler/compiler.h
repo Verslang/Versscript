@@ -30,6 +30,12 @@ public:
     // Set window mode: true = GUI (no console), false = console
     void setNoWindow(bool noWindow) { noWindow_ = noWindow; }
 
+    // Build a .vsbin binary file from a Versscript source file
+    bool buildBinary(const std::string& inputFile, const std::string& outputFile);
+
+    // Run a .vsbin binary file
+    static bool runBinary(const std::string& binaryFile, class Runtime& runtime);
+
 private:
     std::vector<std::string> errors_;
     int optLevel_ = 0;

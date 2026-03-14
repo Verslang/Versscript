@@ -10,13 +10,14 @@ class VersscriptDebugSession {
     constructor() {
         this._seq = 1;
         this._pendingResponses = new Map();
-        this._breakpoints = new Map(); // file -> line[]
+        this._breakpoints = new Map(); // file -> breakpoints[]
         this._process = null;
         this._sendResponse = null;
         this._sendEvent = null;
         this._buffer = '';
         this._variableRefs = new Map();
         this._scopeRefs = new Map();
+        this._launchArgs = null;
     }
 
     // Called by the debug adapter to set response/event senders
@@ -47,11 +48,14 @@ class VersscriptDebugSession {
         if (msg.event === 'initialized') {
             this._sendEvent('initialized');
         } else if (msg.event === 'stopped') {
-            this._sendEvent('stopped', {
+            const body = {
                 reason: msg.reason || 'breakpoint',
-                threadId: 1,
-                allThreadsStopped: true
-            });
+                threadId: msg.threadId || 1,
+                allThreadsStopped: msg.allThreadsStopped !== undefined ? msg.allThreadsStopped : true
+            };
+            if (msg.description) body.description = msg.description;
+            if (msg.text) body.text = msg.text;
+            this._sendEvent('stopped', body);
         } else if (msg.event === 'output') {
             if (msg.text) {
                 this._sendEvent('output', {
@@ -62,10 +66,15 @@ class VersscriptDebugSession {
         } else if (msg.event === 'terminated') {
             this._sendEvent('terminated');
         } else if (msg.event === 'started') {
-            // Script execution started — send a step-in to stop on first line if configured
+            // Script execution started — pause on first line if configured
             if (this._stopOnEntry) {
                 this._sendToRuntime({ cmd: 'pause' });
             }
+        } else if (msg.event === 'loadedSource') {
+            this._sendEvent('loadedSource', {
+                reason: msg.reason || 'new',
+                source: msg.source || {}
+            });
         } else if (msg.event === 'response') {
             // Handle responses to our commands
             const cmd = msg.cmd;
@@ -79,8 +88,17 @@ class VersscriptDebugSession {
 
     // Send a command and wait for response
     async _requestRuntime(cmd) {
-        return new Promise(resolve => {
-            this._pendingResponses.set(cmd.cmd, resolve);
+        return new Promise((resolve, reject) => {
+            // Timeout after 10 seconds
+            const timeout = setTimeout(() => {
+                this._pendingResponses.delete(cmd.cmd);
+                reject(new Error(`Timeout waiting for ${cmd.cmd} response`));
+            }, 10000);
+
+            this._pendingResponses.set(cmd.cmd, (msg) => {
+                clearTimeout(timeout);
+                resolve(msg);
+            });
             this._sendToRuntime(cmd);
         });
     }
@@ -91,23 +109,47 @@ class VersscriptDebugSession {
         return {
             supportsConfigurationDoneRequest: true,
             supportsFunctionBreakpoints: false,
-            supportsConditionalBreakpoints: false,
+            supportsConditionalBreakpoints: true,
+            supportsHitConditionalBreakpoints: true,
+            supportsLogPoints: true,
             supportsEvaluateForHovers: true,
+            supportsSetVariable: true,
             supportsStepBack: false,
-            supportsSetVariable: false,
             supportsRestartFrame: false,
             supportsGotoTargetsRequest: false,
             supportsStepInTargetsRequest: false,
             supportsCompletionsRequest: false,
             supportsTerminateRequest: true,
             supportTerminateDebuggee: true,
+            supportsRestartRequest: true,
+            supportsLoadedSourcesRequest: true,
             supportsDelayedStackTraceLoading: false,
+            supportsExceptionInfoRequest: true,
+            supportsValueFormattingOptions: false,
+            supportsExceptionOptions: true,
+            exceptionBreakpointFilters: [
+                {
+                    filter: 'all',
+                    label: 'All Exceptions',
+                    description: 'Break when any exception is raised',
+                    default: false,
+                    supportsCondition: false
+                },
+                {
+                    filter: 'uncaught',
+                    label: 'Uncaught Exceptions',
+                    description: 'Break on exceptions not caught by try/catch',
+                    default: true,
+                    supportsCondition: false
+                }
+            ]
         };
     }
 
     async launch(args) {
         const program = args.program;
         this._stopOnEntry = args.stopOnEntry || false;
+        this._launchArgs = args;
 
         // Find verss executable
         let verssPath = args.verssPath || 'verss';
@@ -168,27 +210,42 @@ class VersscriptDebugSession {
 
     async setBreakpoints(args) {
         const filePath = args.source.path;
-        const lines = (args.breakpoints || []).map(bp => bp.line);
-
         // Normalize path for Windows
         const normalizedPath = filePath.replace(/\//g, '\\');
-        this._breakpoints.set(normalizedPath, lines);
 
-        // Send to runtime
+        // Build breakpoint objects with conditions
+        const breakpoints = (args.breakpoints || []).map(bp => ({
+            line: bp.line,
+            condition: bp.condition || '',
+            hitCondition: bp.hitCondition || '',
+            logMessage: bp.logMessage || ''
+        }));
+
+        this._breakpoints.set(normalizedPath, breakpoints);
+
+        // Send to runtime with full breakpoint info
         const resp = await this._requestRuntime({
             cmd: 'setBreakpoints',
             file: normalizedPath,
-            lines: lines
+            breakpoints: breakpoints
         });
 
         // Return verified breakpoints
-        const breakpoints = lines.map(line => ({
-            verified: true,
-            line: line,
+        const respBreakpoints = (resp.breakpoints || breakpoints).map((bp, i) => ({
+            verified: bp.verified !== undefined ? bp.verified : true,
+            line: bp.line || (breakpoints[i] ? breakpoints[i].line : 0),
             source: args.source
         }));
 
-        return { breakpoints };
+        return { breakpoints: respBreakpoints };
+    }
+
+    async setExceptionBreakpoints(args) {
+        const filters = args.filters || [];
+        await this._requestRuntime({
+            cmd: 'setExceptionBreakpoints',
+            filters: filters
+        });
     }
 
     async configurationDone() {
@@ -206,7 +263,7 @@ class VersscriptDebugSession {
         const frames = (resp.frames || []).map((f, i) => ({
             id: f.id !== undefined ? f.id : i,
             name: f.name || '<unknown>',
-            source: {
+            source: f.source || {
                 name: path.basename(f.file || ''),
                 path: f.file || ''
             },
@@ -216,7 +273,7 @@ class VersscriptDebugSession {
 
         return {
             stackFrames: frames,
-            totalFrames: frames.length
+            totalFrames: resp.totalFrames || frames.length
         };
     }
 
@@ -232,7 +289,8 @@ class VersscriptDebugSession {
             return {
                 name: s.name,
                 variablesReference: s.ref,
-                expensive: s.expensive || false
+                expensive: s.expensive || false,
+                presentationHint: s.presentationHint || undefined
             };
         });
 
@@ -242,7 +300,9 @@ class VersscriptDebugSession {
     async variables(args) {
         const resp = await this._requestRuntime({
             cmd: 'variables',
-            ref: args.variablesReference
+            ref: args.variablesReference,
+            start: args.start,
+            count: args.count
         });
 
         const variables = (resp.variables || []).map(v => {
@@ -251,22 +311,46 @@ class VersscriptDebugSession {
             if (info.ref) {
                 varRef = info.ref;
             }
-            return {
+            const result = {
                 name: v.name,
                 value: info.value || 'undefined',
                 type: info.type || 'unknown',
                 variablesReference: varRef
             };
+            if (info.indexedVariables) result.indexedVariables = info.indexedVariables;
+            if (info.namedVariables) result.namedVariables = info.namedVariables;
+            return result;
         });
 
         return { variables };
+    }
+
+    async setVariable(args) {
+        const resp = await this._requestRuntime({
+            cmd: 'setVariable',
+            variablesReference: args.variablesReference,
+            name: args.name,
+            value: args.value
+        });
+
+        if (resp.success) {
+            const info = resp.result || {};
+            return {
+                value: info.value || args.value,
+                type: info.type,
+                variablesReference: info.ref || 0
+            };
+        } else {
+            throw new Error(resp.error || 'Failed to set variable');
+        }
     }
 
     async evaluate(args) {
         const resp = await this._requestRuntime({
             cmd: 'evaluate',
             expr: args.expression,
-            frameId: args.frameId || 0
+            frameId: args.frameId || 0,
+            context: args.context || 'repl'
         });
 
         if (resp.success) {
@@ -277,10 +361,33 @@ class VersscriptDebugSession {
                 variablesReference: info.ref || 0
             };
         } else {
-            return {
-                result: resp.error || 'Cannot evaluate',
-                variablesReference: 0
-            };
+            if (args.context === 'hover') {
+                // Don't show errors for hover
+                return { result: '', variablesReference: 0 };
+            }
+            throw new Error(resp.error || 'Cannot evaluate');
+        }
+    }
+
+    async loadedSources() {
+        const resp = await this._requestRuntime({ cmd: 'loadedSources' });
+        const sources = (resp.sources || []).map(s => ({
+            name: s.name || '',
+            path: s.path || ''
+        }));
+        return { sources };
+    }
+
+    async source(args) {
+        const resp = await this._requestRuntime({
+            cmd: 'source',
+            path: args.source ? args.source.path : ''
+        });
+
+        if (resp.success) {
+            return { content: resp.content || '' };
+        } else {
+            throw new Error('Source not available');
         }
     }
 
@@ -303,6 +410,22 @@ class VersscriptDebugSession {
 
     async pause() {
         this._sendToRuntime({ cmd: 'pause' });
+    }
+
+    async restart(args) {
+        // Kill current process
+        if (this._process) {
+            this._sendToRuntime({ cmd: 'disconnect' });
+            this._process.kill();
+            this._process = null;
+        }
+        // Clear pending responses
+        this._pendingResponses.clear();
+        this._buffer = '';
+        // Relaunch
+        if (this._launchArgs) {
+            await this.launch(this._launchArgs);
+        }
     }
 
     async terminate() {
@@ -409,6 +532,10 @@ class VersscriptInlineDebugAdapter {
                 case 'setBreakpoints':
                     sendResponse(await this._session.setBreakpoints(message.arguments || {}));
                     break;
+                case 'setExceptionBreakpoints':
+                    await this._session.setExceptionBreakpoints(message.arguments || {});
+                    sendResponse();
+                    break;
                 case 'configurationDone':
                     await this._session.configurationDone();
                     sendResponse();
@@ -425,8 +552,17 @@ class VersscriptInlineDebugAdapter {
                 case 'variables':
                     sendResponse(await this._session.variables(message.arguments || {}));
                     break;
+                case 'setVariable':
+                    sendResponse(await this._session.setVariable(message.arguments || {}));
+                    break;
                 case 'evaluate':
                     sendResponse(await this._session.evaluate(message.arguments || {}));
+                    break;
+                case 'loadedSources':
+                    sendResponse(await this._session.loadedSources());
+                    break;
+                case 'source':
+                    sendResponse(await this._session.source(message.arguments || {}));
                     break;
                 case 'continue':
                     sendResponse(await this._session.continue_());
@@ -445,6 +581,10 @@ class VersscriptInlineDebugAdapter {
                     break;
                 case 'pause':
                     await this._session.pause();
+                    sendResponse();
+                    break;
+                case 'restart':
+                    await this._session.restart(message.arguments || {});
                     sendResponse();
                     break;
                 case 'terminate':

@@ -2,14 +2,28 @@
     "iconDefinitions": {
         "versscript": {
             "iconPath": "./icons/versscript-file.svg"
+        },
+        "versscript-obf": {
+            "iconPath": "./icons/versscript-obf.svg"
+        },
+        "versscript-bin": {
+            "iconPath": "./icons/versscript-bin.svg"
         }
     },
     "fileExtensions": {
         "vs": "versscript",
-        "verss": "versscript"
+        "verss": "versscript",
+        "vsbin": "versscript-bin",
+        "verssbin": "versscript-bin"
     },
     "fileNames": {},
     "languageIds": {
-        "versscript": "versscript"
+        "versscript": "versscript",
+        "versscript-obfuscated": "versscript-obf",
+        "versscript-binary": "versscript-bin"
+    },
+    "fileNamePatterns": {
+        "*.obf.vs": "versscript-obf",
+        "*.obf.verss": "versscript-obf"
     }
 }

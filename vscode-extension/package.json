@@ -2,7 +2,7 @@
     "name": "versscript",
     "displayName": "Versscript",
     "description": "Language support for Versscript (.vs, .verss) - syntax highlighting, autocomplete, IntelliSense, and debugging",
-    "version": "1.4.0",
+    "version": "1.6.0",
     "publisher": "lonidev",
     "icon": "icon.png",
     "engines": {
@@ -30,6 +30,25 @@
                     "light": "./icons/versscript-file.svg",
                     "dark": "./icons/versscript-file.svg"
                 }
+            },
+            {
+                "id": "versscript-obfuscated",
+                "aliases": ["Versscript Obfuscated"],
+                "filenamePatterns": ["*.obf.vs", "*.obf.verss"],
+                "configuration": "./language-configuration.json",
+                "icon": {
+                    "light": "./icons/versscript-obf.svg",
+                    "dark": "./icons/versscript-obf.svg"
+                }
+            },
+            {
+                "id": "versscript-binary",
+                "aliases": ["Versscript Binary"],
+                "extensions": [".vsbin", ".verssbin"],
+                "icon": {
+                    "light": "./icons/versscript-bin.svg",
+                    "dark": "./icons/versscript-bin.svg"
+                }
             }
         ],
         "iconThemes": [
@@ -44,12 +63,22 @@
                 "language": "versscript",
                 "scopeName": "source.versscript",
                 "path": "./syntaxes/versscript.tmLanguage.json"
+            },
+            {
+                "language": "versscript-obfuscated",
+                "scopeName": "source.versscript",
+                "path": "./syntaxes/versscript.tmLanguage.json"
             }
         ],
         "snippets": [
             {
                 "language": "versscript",
                 "path": "./snippets/versscript.json"
+            }
+        ],
+        "breakpoints": [
+            {
+                "language": "versscript"
             }
         ],
         "debuggers": [
@@ -85,6 +114,12 @@
                                 "type": "object",
                                 "description": "Environment variables for the debugged script",
                                 "default": {}
+                            },
+                            "args": {
+                                "type": "array",
+                                "description": "Command line arguments passed to the script",
+                                "items": { "type": "string" },
+                                "default": []
                             }
                         }
                     }

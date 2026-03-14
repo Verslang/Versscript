@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <windows.h>
 #endif
 
@@ -76,6 +77,8 @@ void printHelp() {
     std::cout << "    " << Color::Gray << "--independent        Bundle verss runtime (no installation needed)" << Color::Reset << std::endl;
     std::cout << "    " << Color::Gray << "--dependent          Requires verss in PATH (smaller output)" << Color::Reset << std::endl;
     std::cout << "    " << Color::Gray << "--no-window          Hide console window (GUI/background app)" << Color::Reset << std::endl;
+    std::cout << "  " << Color::BCyan << "verss build" << Color::Reset << " <file.vs> [-o output]    Build to .vsbin binary" << std::endl;
+    std::cout << "    " << Color::Gray << "--debug              Include debug information" << Color::Reset << std::endl;
     std::cout << "  " << Color::BCyan << "verss obfuscate" << Color::Reset << " <file.vs> [-o out] Obfuscate a Versscript file" << std::endl;
     std::cout << "    " << Color::Gray << "--no-rename          Don't rename variables" << Color::Reset << std::endl;
     std::cout << "    " << Color::Gray << "--no-strings         Don't encode strings" << Color::Reset << std::endl;
@@ -101,7 +104,7 @@ void printHelp() {
     std::cout << "  <settings:...> in script     Script-level settings" << std::endl;
     std::cout << "  -key:value CLI args          CLI overrides (highest priority)" << Color::Reset << std::endl;
     std::cout << std::endl;
-    std::cout << "File extensions: " << Color::Cyan << ".vs" << Color::Reset << ", " << Color::Cyan << ".verss" << Color::Reset << std::endl;
+    std::cout << "File extensions: " << Color::Cyan << ".vs" << Color::Reset << ", " << Color::Cyan << ".verss" << Color::Reset << ", " << Color::Cyan << ".vsbin" << Color::Reset << ", " << Color::Cyan << ".verssbin" << Color::Reset << std::endl;
 }
 
 void runREPL() {
@@ -781,6 +784,7 @@ int main(int argc, char* argv[]) {
             runtime.setDevMode(true);
             runtime.setOverridePerms(true);
             runtime.setDebugger(&debugger);
+            debugger.setRuntime(&runtime);
             if (!cliOverrides.empty()) {
                 runtime.applyCliOverrides(cliOverrides);
             }
@@ -815,6 +819,20 @@ int main(int argc, char* argv[]) {
         }
         // If it's a file, run it directly; otherwise treat as project script name
         if (std::filesystem::exists(filename)) {
+            auto ext = std::filesystem::path(filename).extension().string();
+            if (ext == ".vsbin" || ext == ".verssbin") {
+                try {
+                    Runtime runtime;
+                    runtime.setDevMode(devMode);
+                    if (devMode) runtime.setOverridePerms(true);
+                    if (!cliOverrides.empty()) runtime.applyCliOverrides(cliOverrides);
+                    if (Compiler::runBinary(filename, runtime)) return 0;
+                    return 1;
+                } catch (const std::exception& e) {
+                    std::cerr << "\033[1;31mError\033[0m: " << e.what() << std::endl;
+                    return 1;
+                }
+            }
             return runFile(filename, devMode, debugMode, cliOverrides);
         }
         // Try as project script
@@ -861,9 +879,46 @@ int main(int argc, char* argv[]) {
         }
         return compileFile(input, outputFile, optLevel, compileMode, noWindow);
     }
+    if (command == "build") {
+        std::string inputFile;
+        for (int i = 2; i < argc; i++) {
+            std::string arg = argv[i];
+            if (arg[0] != '-') { inputFile = arg; break; }
+        }
+        if (inputFile.empty()) {
+            std::cerr << "Error: No input file specified" << std::endl;
+            std::cerr << "Usage: verss build <file.vs> [-o output.vsbin]" << std::endl;
+            return 1;
+        }
+        Compiler compiler;
+        compiler.setDebug(debugMode);
+        if (compiler.buildBinary(inputFile, outputFile)) {
+            return 0;
+        } else {
+            for (auto& err : compiler.errors()) {
+                std::cerr << err << std::endl;
+            }
+            return 1;
+        }
+    }
     
     // If no command matches, try to run as file
     if (std::filesystem::exists(command)) {
+        auto ext = std::filesystem::path(command).extension().string();
+        // Run .vsbin/.verssbin binary files
+        if (ext == ".vsbin" || ext == ".verssbin") {
+            try {
+                Runtime runtime;
+                runtime.setDevMode(devMode);
+                if (devMode) runtime.setOverridePerms(true);
+                if (!cliOverrides.empty()) runtime.applyCliOverrides(cliOverrides);
+                if (Compiler::runBinary(command, runtime)) return 0;
+                return 1;
+            } catch (const std::exception& e) {
+                std::cerr << "\033[1;31mError\033[0m: " << e.what() << std::endl;
+                return 1;
+            }
+        }
         return runFile(command, devMode, debugMode, cliOverrides);
     }
     
