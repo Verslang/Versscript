@@ -454,6 +454,78 @@ const KEYWORDS = [
     'true', 'false', 'null', 'none'
 ];
 
+// Settings keys and their valid values (for <settings:> and .vconf autocomplete)
+const SETTINGS_KEYS = {
+    commentMode: {
+        values: ['versscript', 'javascript', 'python', 'lua', 'c', 'hash'],
+        desc: 'Comment syntax mode (§, //, #, --)'
+    },
+    CommentMode: {
+        values: ['versscript', 'javascript', 'python', 'lua', 'c', 'hash'],
+        desc: 'Comment syntax mode (case-insensitive alias)'
+    },
+    strictMode: {
+        values: ['true', 'false'],
+        desc: 'Enable strict type checking'
+    },
+    devMode: {
+        values: ['true', 'false'],
+        desc: 'Enable development mode (extra logging)'
+    },
+    runtime: {
+        values: ['mutable', 'locked'],
+        desc: 'Whether the runtime can be modified at runtime'
+    },
+    functions: {
+        values: ['mutable', 'immutable'],
+        desc: 'Whether functions can be redefined'
+    },
+    ram: {
+        values: ['64', '128', '256', '512', '1024'],
+        desc: 'Memory limit in MB for ram module'
+    },
+    instances: {
+        values: ['single', 'parallel'],
+        desc: 'Instance execution mode'
+    },
+    maxIterations: {
+        values: ['100000', '1000000', '5000000', '10000000'],
+        desc: 'Loop iteration safety limit'
+    },
+    SecurityMode: {
+        values: ['Normal', 'Strict'],
+        desc: 'Security enforcement level'
+    },
+    profile: {
+        values: ['dev', 'development', 'server', 'secure', 'production'],
+        desc: 'Apply a preset profile'
+    },
+    Permissions: {
+        values: ['allow *', 'deny *', 'file.read', 'file.write', 'file.execute', 'net.http', 'net.tcp', 'net.download', 'process.exec', 'process.spawn', 'window', 'clipboard', 'discord'],
+        desc: 'Permission grants (space-separated list)'
+    }
+};
+
+// Vconf block names for autocomplete
+const VCONF_BLOCKS = {
+    performance: {
+        keys: { monitor: ['true', 'false'], maxIterations: ['1000000', '5000000', '10000000'] },
+        desc: 'Performance tuning settings'
+    },
+    network: {
+        keys: { tcp: ['true', 'false'], timeout: ['5000', '10000', '30000', '60000'] },
+        desc: 'Network configuration'
+    },
+    database: {
+        keys: { host: ['localhost'], port: ['5432', '3306', '27017'], name: [] },
+        desc: 'Database connection settings'
+    },
+    security: {
+        keys: { mode: ['Normal', 'Strict'], sandbox: ['true', 'false'] },
+        desc: 'Security settings'
+    }
+};
+
 function activate(context) {
     // ==================== Diagnostics ====================
     const diagnosticCollection = vscode.languages.createDiagnosticCollection('versscript');
@@ -773,6 +845,151 @@ function activate(context) {
     }, '(', ',');
 
     context.subscriptions.push(dotProvider, importProvider, generalProvider, hoverProvider, signatureProvider);
+
+    // ==================== Settings Autocomplete ====================
+
+    // 6. Settings block completion (inside <settings: ...>)
+    const settingsProvider = vscode.languages.registerCompletionItemProvider('versscript', {
+        provideCompletionItems(document, position) {
+            const line = document.lineAt(position).text;
+            const prefix = line.substring(0, position.character);
+
+            // Check if cursor is inside <settings: ...>
+            if (!prefix.match(/<settings:\s*/i)) return undefined;
+
+            // After = sign — suggest values
+            const eqMatch = prefix.match(/<settings:.*?(\w+)\s*=\s*(\w*)$/i);
+            if (eqMatch) {
+                const key = eqMatch[1];
+                const setting = SETTINGS_KEYS[key];
+                if (setting && setting.values) {
+                    return setting.values.map(v => {
+                        const item = new vscode.CompletionItem(v, vscode.CompletionItemKind.Value);
+                        item.detail = setting.desc;
+                        return item;
+                    });
+                }
+                return undefined;
+            }
+
+            // After comma or space — suggest setting keys
+            if (prefix.match(/<settings:\s*\w*$|,\s*\w*$/i)) {
+                return Object.entries(SETTINGS_KEYS).map(([key, info]) => {
+                    const item = new vscode.CompletionItem(key, vscode.CompletionItemKind.Property);
+                    item.detail = info.desc;
+                    item.insertText = new vscode.SnippetString(key + '=${1:' + (info.values[0] || 'value') + '}');
+                    item.documentation = new vscode.MarkdownString(
+                        '**' + key + '**\n\n' + info.desc + '\n\nValues: `' + info.values.join('`, `') + '`'
+                    );
+                    return item;
+                });
+            }
+
+            return undefined;
+        }
+    }, ' ', ',', ':');
+
+    // 7. Vconf file completion (versscript.vconf, versscript.vsettings, config.vconf)
+    const vconfProvider = vscode.languages.registerCompletionItemProvider(
+        [{ pattern: '**/*.vconf' }, { pattern: '**/*.vsettings' }],
+        {
+            provideCompletionItems(document, position) {
+                const line = document.lineAt(position).text;
+                const prefix = line.substring(0, position.character).trim();
+
+                // After = sign — suggest values for the key
+                const eqMatch = prefix.match(/^(\w+)\s*=\s*(\w*)$/);
+                if (eqMatch) {
+                    const key = eqMatch[1];
+                    const setting = SETTINGS_KEYS[key];
+                    if (setting && setting.values) {
+                        return setting.values.map(v => {
+                            const item = new vscode.CompletionItem(v, vscode.CompletionItemKind.Value);
+                            item.detail = setting.desc;
+                            return item;
+                        });
+                    }
+                    // Check if we're inside a block
+                    for (let i = position.line - 1; i >= 0; i--) {
+                        const prevLine = document.lineAt(i).text.trim();
+                        if (prevLine === '}') break;
+                        const blockMatch = prevLine.match(/^(\w+)\s*\{$/);
+                        if (blockMatch) {
+                            const block = VCONF_BLOCKS[blockMatch[1]];
+                            if (block && block.keys[key]) {
+                                return block.keys[key].map(v => {
+                                    const item = new vscode.CompletionItem(v, vscode.CompletionItemKind.Value);
+                                    return item;
+                                });
+                            }
+                            break;
+                        }
+                    }
+                    return undefined;
+                }
+
+                // At start of line — suggest keys, blocks, directives
+                const items = [];
+
+                // Top-level setting keys
+                for (const [key, info] of Object.entries(SETTINGS_KEYS)) {
+                    const item = new vscode.CompletionItem(key, vscode.CompletionItemKind.Property);
+                    item.detail = info.desc;
+                    item.insertText = new vscode.SnippetString(key + '=${1:' + (info.values[0] || 'value') + '}');
+                    items.push(item);
+                }
+
+                // Block names
+                for (const [name, info] of Object.entries(VCONF_BLOCKS)) {
+                    const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.Struct);
+                    item.detail = info.desc;
+                    item.insertText = new vscode.SnippetString(name + ' {\n\t${0}\n}');
+                    items.push(item);
+                }
+
+                // Profile directive
+                const profileItem = new vscode.CompletionItem('profile:', vscode.CompletionItemKind.Keyword);
+                profileItem.detail = 'Apply a preset profile';
+                profileItem.insertText = new vscode.SnippetString('profile:${1|dev,server,secure,production|}');
+                items.push(profileItem);
+
+                // Permissions directive
+                const permItem = new vscode.CompletionItem('Permissions:', vscode.CompletionItemKind.Keyword);
+                permItem.detail = 'Grant permissions to the script';
+                permItem.insertText = new vscode.SnippetString('Permissions: ${1:file.read file.write net.http}');
+                items.push(permItem);
+
+                // Check if in a block — suggest block-specific keys
+                for (let i = position.line - 1; i >= 0; i--) {
+                    const prevLine = document.lineAt(i).text.trim();
+                    if (prevLine === '}') break;
+                    const blockMatch = prevLine.match(/^(\w+)\s*\{$/);
+                    if (blockMatch) {
+                        const block = VCONF_BLOCKS[blockMatch[1]];
+                        if (block) {
+                            for (const [key, vals] of Object.entries(block.keys)) {
+                                const bItem = new vscode.CompletionItem(key, vscode.CompletionItemKind.Property);
+                                bItem.detail = blockMatch[1] + '.' + key;
+                                if (vals.length > 0) {
+                                    bItem.insertText = new vscode.SnippetString(key + '=${1|' + vals.join(',') + '|}');
+                                } else {
+                                    bItem.insertText = new vscode.SnippetString(key + '=${1:value}');
+                                }
+                                bItem.sortText = '0' + key;  // prioritize block keys
+                                items.push(bItem);
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                return items;
+            }
+        },
+        '=', ' '
+    );
+
+    context.subscriptions.push(settingsProvider, vconfProvider);
 
     // ==================== Debugger Integration ====================
     const { VersscriptDebugAdapterFactory } = require('./debugAdapter');

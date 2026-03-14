@@ -49,6 +49,13 @@
                     "light": "./icons/versscript-bin.svg",
                     "dark": "./icons/versscript-bin.svg"
                 }
+            },
+            {
+                "id": "versscript-config",
+                "aliases": ["Versscript Config"],
+                "extensions": [".vconf", ".vsettings"],
+                "filenames": ["versscript.vconf", "versscript.vsettings"],
+                "configuration": "./language-configuration.json"
             }
         ],
         "iconThemes": [

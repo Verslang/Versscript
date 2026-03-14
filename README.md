@@ -3858,6 +3858,8 @@ The Versscript VS Code extension provides a full development experience.
 
 ## Configuration Files
 
+> **Full documentation:** See [`docs/SETTINGS.md`](docs/SETTINGS.md) for the complete settings reference, including all available keys, profiles, permission blocks, and configuration file format.
+
 ### versscript.vconf
 
 Project-level configuration:
@@ -3923,6 +3925,20 @@ verss run hello.vs
 verss run calculator_gui.vs --dev
 verss run discord_bot/main.vs --dev
 ```
+
+### 50 Project Examples
+
+The `examples/projects/` directory contains **50 complete project tutorials** organized by difficulty, each with working source code and a step-by-step README guide.
+
+**Beginner (1–10):** Hello World, Number Guessing Game, Todo List CLI, Calculator, Web Server, REST API, Static Site Generator, Chat Server, File Manager CLI, Password Generator
+
+**Intermediate (11–25):** Markdown Parser, JSON Database, Discord Bot, URL Shortener, Port Scanner, Encryption Tool, Log Analyzer, CSV Processor, Countdown Timer, Unit Converter, Quiz App GUI, Contact Book, Weather Dashboard, Blog Engine, Task Scheduler
+
+**Advanced (26–40):** Text Adventure Game, Morse Code Translator, Matrix Rain Effect, Hash Cracker (Educational), Web Scraper, Form Builder, Color Palette Generator, Mini Shell, Config Manager, File Watcher, Fibonacci Art, Student Grade System, Inventory System, Regex Tester (Web), Binary/Hex Converter
+
+**Expert (41–50):** RPG Battle System, API Gateway, Template Engine, Rate Limiter, Event System, Plugin Loader, GUI Notepad, Crypto Wallet Simulator, Mini Compiler, Full-Stack App
+
+Browse all projects: [`examples/projects/README.md`](examples/projects/README.md)
 
 ---
 
@@ -5447,6 +5463,16 @@ A: Configure with `<settings: ram: 4096mb>` or via CLI: `verss run app.vs -ram:8
 5. Commit (`git commit -m "Add my feature"`)
 6. Push (`git push origin feature/my-feature`)
 7. Open a Pull Request
+
+---
+
+## VersOS
+
+**VersOS** is a full operating system written entirely in Versscript — a desktop environment, file system, package manager, terminal, text editor, and more, all running on the Versscript runtime.
+
+- **Repository:** [github.com/Verslang/VersOS](https://github.com/Verslang/VersOS)
+- **32 files** across 11 directories (~166 KB of Versscript code)
+- Includes: kernel, shell, window manager, app framework, settings, networking stack
 
 ---
 

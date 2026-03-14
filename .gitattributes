@@ -1,13 +1,18 @@
 # Versscript Language Detection
-# Tell GitHub Linguist that .vs files are Versscript, not GLSL
-*.vs linguist-language=Versscript
-*.verss linguist-language=Versscript
+# GitHub Linguist doesn't know "Versscript" yet, so .vs files get mis-detected as GLSL.
+# Mark them as vendored to remove GLSL from the language stats.
+# The repo will correctly show C++, JavaScript, etc.
+*.vs linguist-vendored
+*.verss linguist-vendored
 *.vsbin linguist-detectable=false
 
 # Vendored / generated — exclude from language stats
 build/** linguist-vendored
-installer/VersscriptSetup.exe linguist-vendored
+installer/** linguist-vendored
 vscode-extension/*.vsix linguist-vendored
 vscode-extension/debugAdapter.js linguist-generated
 *.obj linguist-vendored
 *.exe linguist-vendored
+examples/** linguist-vendored
+docs-site/** linguist-vendored
+VersOS/** linguist-vendored

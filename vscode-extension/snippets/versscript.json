@@ -154,6 +154,36 @@
         "body": ["<settings: ${1:key}=${2:value}>"],
         "description": "Settings declaration"
     },
+    "Settings JavaScript Mode": {
+        "prefix": "settingsjs",
+        "body": ["<settings: commentMode=javascript>"],
+        "description": "Enable JavaScript-style comments (// and /* */)"
+    },
+    "Settings Python Mode": {
+        "prefix": "settingspy",
+        "body": ["<settings: commentMode=python>"],
+        "description": "Enable Python-style comments (#)"
+    },
+    "Settings Production": {
+        "prefix": "settingsprod",
+        "body": ["<settings: commentMode=javascript, profile=production, strictMode=true>"],
+        "description": "Production settings preset"
+    },
+    "Settings Development": {
+        "prefix": "settingsdev",
+        "body": ["<settings: commentMode=javascript, devMode=true, profile=dev>"],
+        "description": "Development settings preset"
+    },
+    "Settings Server": {
+        "prefix": "settingsserver",
+        "body": ["<settings: commentMode=javascript, profile=server, ram=${1:512}>"],
+        "description": "Server settings preset"
+    },
+    "Settings Multi": {
+        "prefix": "settingsmulti",
+        "body": ["<settings: commentMode=${1|versscript,javascript,python,lua|}, strictMode=${2|false,true|}, devMode=${3|false,true|}>"],
+        "description": "Multiple settings with choices"
+    },
     "Permissions": {
         "prefix": "permissions",
         "body": [
