@@ -1,0 +1,15 @@
+{
+  "name": "testproject",
+  "version": "1.0.0",
+  "description": "A test project",
+  "main": "main.vs",
+  "author": "TestAuthor",
+  "license": "MIT",
+  "commentMode": "versscript",
+  "dependencies": {},
+  "scripts": {
+    "start": "verss run main.vs",
+    "build": "verss compile main.vs --independent",
+    "check": "verss check main.vs"
+  }
+}

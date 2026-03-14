@@ -1,0 +1,15 @@
+{
+    "iconDefinitions": {
+        "versscript": {
+            "iconPath": "./icons/versscript-file.svg"
+        }
+    },
+    "fileExtensions": {
+        "vs": "versscript",
+        "verss": "versscript"
+    },
+    "fileNames": {},
+    "languageIds": {
+        "versscript": "versscript"
+    }
+}

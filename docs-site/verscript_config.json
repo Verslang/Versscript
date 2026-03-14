@@ -1,0 +1,6 @@
+{
+    "name": "versscript-docs",
+    "version": "1.0.0",
+    "main": "server.vs",
+    "description": "Official Versscript Documentation Website"
+}

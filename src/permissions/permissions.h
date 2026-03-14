@@ -1,0 +1,45 @@
+#pragma once
+#include <string>
+#include <unordered_set>
+#include <unordered_map>
+#include <stdexcept>
+
+namespace versscript {
+
+class PermissionSystem {
+public:
+    PermissionSystem() = default;
+    
+    // Grant a permission
+    void grant(const std::string& perm);
+    
+    // Revoke a permission
+    void revoke(const std::string& perm);
+    
+    // Check if permission is granted (throws if not)
+    void check(const std::string& perm) const;
+    
+    // Check if permission is granted (returns bool)
+    bool has(const std::string& perm) const;
+    
+    // Grant all permissions
+    void grantAll();
+    
+    // Revoke all permissions
+    void denyAll();
+    
+    // Set override mode (dev mode - all permissions granted)
+    void setOverride(bool override) { override_ = override; }
+    
+    // List granted permissions
+    std::unordered_set<std::string> listGranted() const;
+    
+    // Get all registered permissions
+    static const std::unordered_map<std::string, std::string>& allPermissions();
+
+private:
+    std::unordered_set<std::string> granted_;
+    bool override_ = false;
+};
+
+} // namespace versscript

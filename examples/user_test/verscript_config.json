@@ -1,0 +1,15 @@
+{
+  "name": "User",
+  "version": "1.0",
+  "description": "A cool project",
+  "main": "main.vs",
+  "author": "Lonidev",
+  "license": "MIT",
+  "commentMode": "versscript",
+  "dependencies": {},
+  "scripts": {
+    "start": "verss run main.vs",
+    "build": "verss compile main.vs --independent",
+    "check": "verss check main.vs"
+  }
+}

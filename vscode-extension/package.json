@@ -1,0 +1,176 @@
+{
+    "name": "versscript",
+    "displayName": "Versscript",
+    "description": "Language support for Versscript (.vs, .verss) - syntax highlighting, autocomplete, IntelliSense, and debugging",
+    "version": "1.4.0",
+    "publisher": "lonidev",
+    "icon": "icon.png",
+    "engines": {
+        "vscode": "^1.80.0"
+    },
+    "categories": [
+        "Programming Languages",
+        "Snippets",
+        "Debuggers"
+    ],
+    "main": "./extension.js",
+    "activationEvents": [
+        "onLanguage:versscript",
+        "onDebugResolve:versscript",
+        "onCommand:versscript.debugFile"
+    ],
+    "contributes": {
+        "languages": [
+            {
+                "id": "versscript",
+                "aliases": ["Versscript", "verss"],
+                "extensions": [".vs", ".verss"],
+                "configuration": "./language-configuration.json",
+                "icon": {
+                    "light": "./icons/versscript-file.svg",
+                    "dark": "./icons/versscript-file.svg"
+                }
+            }
+        ],
+        "iconThemes": [
+            {
+                "id": "versscript-icons",
+                "label": "Versscript Icons",
+                "path": "./versscript-icon-theme.json"
+            }
+        ],
+        "grammars": [
+            {
+                "language": "versscript",
+                "scopeName": "source.versscript",
+                "path": "./syntaxes/versscript.tmLanguage.json"
+            }
+        ],
+        "snippets": [
+            {
+                "language": "versscript",
+                "path": "./snippets/versscript.json"
+            }
+        ],
+        "debuggers": [
+            {
+                "type": "versscript",
+                "languages": ["versscript"],
+                "label": "Versscript Debug",
+                "configurationAttributes": {
+                    "launch": {
+                        "required": ["program"],
+                        "properties": {
+                            "program": {
+                                "type": "string",
+                                "description": "Path to the Versscript file to debug",
+                                "default": "${file}"
+                            },
+                            "stopOnEntry": {
+                                "type": "boolean",
+                                "description": "Pause execution on the first line",
+                                "default": false
+                            },
+                            "verssPath": {
+                                "type": "string",
+                                "description": "Path to the verss executable (defaults to 'verss' in PATH)",
+                                "default": "verss"
+                            },
+                            "cwd": {
+                                "type": "string",
+                                "description": "Working directory for the debugged script",
+                                "default": "${workspaceFolder}"
+                            },
+                            "env": {
+                                "type": "object",
+                                "description": "Environment variables for the debugged script",
+                                "default": {}
+                            }
+                        }
+                    }
+                },
+                "initialConfigurations": [
+                    {
+                        "type": "versscript",
+                        "request": "launch",
+                        "name": "Debug Versscript",
+                        "program": "${file}",
+                        "stopOnEntry": false
+                    }
+                ],
+                "configurationSnippets": [
+                    {
+                        "label": "Versscript: Debug File",
+                        "description": "Debug the current Versscript file",
+                        "body": {
+                            "type": "versscript",
+                            "request": "launch",
+                            "name": "Debug Versscript",
+                            "program": "^\"\\${file}\"",
+                            "stopOnEntry": false
+                        }
+                    },
+                    {
+                        "label": "Versscript: Debug (Stop on Entry)",
+                        "description": "Debug with pause on the first line",
+                        "body": {
+                            "type": "versscript",
+                            "request": "launch",
+                            "name": "Debug Versscript (Stop on Entry)",
+                            "program": "^\"\\${file}\"",
+                            "stopOnEntry": true
+                        }
+                    }
+                ]
+            }
+        ],
+        "commands": [
+            {
+                "command": "versscript.debugFile",
+                "title": "Debug Versscript File",
+                "category": "Versscript",
+                "icon": "$(debug-alt)"
+            },
+            {
+                "command": "versscript.debugFileStopOnEntry",
+                "title": "Debug Versscript File (Stop on Entry)",
+                "category": "Versscript"
+            }
+        ],
+        "menus": {
+            "editor/title/run": [
+                {
+                    "command": "versscript.debugFile",
+                    "when": "resourceLangId == versscript",
+                    "group": "navigation@1"
+                }
+            ]
+        },
+        "configurationDefaults": {
+            "editor.tokenColorCustomizations": {
+                "textMateRules": [
+                    {
+                        "scope": "support.class.module.html.versscript",
+                        "settings": { "foreground": "#E44D26", "fontStyle": "bold" }
+                    },
+                    {
+                        "scope": "support.class.module.css.versscript",
+                        "settings": { "foreground": "#2965F1", "fontStyle": "bold" }
+                    },
+                    {
+                        "scope": "support.class.module.js.versscript",
+                        "settings": { "foreground": "#F7DF1E", "fontStyle": "bold" }
+                    },
+                    {
+                        "scope": "support.class.module.cpp.versscript",
+                        "settings": { "foreground": "#00599C", "fontStyle": "bold" }
+                    },
+                    {
+                        "scope": "support.class.module.window.versscript",
+                        "settings": { "foreground": "#68D391", "fontStyle": "bold" }
+                    }
+                ]
+            }
+        }
+    }
+}

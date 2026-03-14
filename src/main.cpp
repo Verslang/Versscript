@@ -1,0 +1,873 @@
+#include "lexer/lexer.h"
+#include "parser/parser.h"
+#include "runtime/runtime.h"
+#include "compiler/compiler.h"
+#include "debugger/debugger.h"
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <filesystem>
+#include <cstring>
+#include <algorithm>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+using namespace versscript;
+
+// ========================= Console Color Helpers =========================
+#ifdef _WIN32
+static void enableVirtualTerminal() {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    GetConsoleMode(hOut, &mode);
+    SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+    GetConsoleMode(hErr, &mode);
+    SetConsoleMode(hErr, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+#endif
+
+namespace Color {
+    constexpr const char* Reset     = "\033[0m";
+    constexpr const char* Bold      = "\033[1m";
+    constexpr const char* Dim       = "\033[2m";
+    // Foreground
+    constexpr const char* Red       = "\033[31m";
+    constexpr const char* Green     = "\033[32m";
+    constexpr const char* Yellow    = "\033[33m";
+    constexpr const char* Blue      = "\033[34m";
+    constexpr const char* Magenta   = "\033[35m";
+    constexpr const char* Cyan      = "\033[36m";
+    constexpr const char* White     = "\033[37m";
+    constexpr const char* Gray      = "\033[90m";
+    // Bold variants
+    constexpr const char* BRed      = "\033[1;31m";
+    constexpr const char* BGreen    = "\033[1;32m";
+    constexpr const char* BYellow   = "\033[1;33m";
+    constexpr const char* BBlue     = "\033[1;34m";
+    constexpr const char* BMagenta  = "\033[1;35m";
+    constexpr const char* BCyan     = "\033[1;36m";
+    constexpr const char* BWhite    = "\033[1;37m";
+}
+
+static const char* VERSION = "1.0.0";
+static const char* BANNER = R"(
+ __     __                         _       _   
+ \ \   / /__ _ __ ___ ___  ___ _ _(_)_ __ | |_ 
+  \ \ / / _ \ '__/ __/ __|/ __| '__| | '_ \| __|
+   \ V /  __/ |  \__ \__ \ (__| |  | | |_) | |_ 
+    \_/ \___|_|  |___/___/\___|_|  |_| .__/ \__|
+                                     |_|        
+)";
+
+void printHelp() {
+    std::cout << Color::BCyan << BANNER << Color::Reset << std::endl;
+    std::cout << Color::BWhite << "Versscript" << Color::Reset
+              << " v" << Color::Green << VERSION << Color::Reset
+              << " - A modern scripting language" << std::endl;
+    std::cout << std::endl;
+    std::cout << Color::BWhite << "Usage:" << Color::Reset << std::endl;
+    std::cout << "  " << Color::BCyan << "verss run" << Color::Reset << " <file.vs>           Run a Versscript file" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss run" << Color::Reset << " <script>            Run a project script (from verscript_config.json)" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss compile" << Color::Reset << " <file.vs> [-o output]  Compile to executable" << std::endl;
+    std::cout << "    " << Color::Gray << "--independent        Bundle verss runtime (no installation needed)" << Color::Reset << std::endl;
+    std::cout << "    " << Color::Gray << "--dependent          Requires verss in PATH (smaller output)" << Color::Reset << std::endl;
+    std::cout << "    " << Color::Gray << "--no-window          Hide console window (GUI/background app)" << Color::Reset << std::endl;
+    std::cout << "  " << Color::BCyan << "verss obfuscate" << Color::Reset << " <file.vs> [-o out] Obfuscate a Versscript file" << std::endl;
+    std::cout << "    " << Color::Gray << "--no-rename          Don't rename variables" << Color::Reset << std::endl;
+    std::cout << "    " << Color::Gray << "--no-strings         Don't encode strings" << Color::Reset << std::endl;
+    std::cout << "    " << Color::Gray << "--no-deadcode        Don't insert dead code" << Color::Reset << std::endl;
+    std::cout << "  " << Color::BCyan << "verss init" << Color::Reset << "                    Initialize a new Versscript project" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss install" << Color::Reset << " <@author:mod>    Install a community module" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss repl" << Color::Reset << "                    Start interactive REPL" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss check" << Color::Reset << " <file.vs>         Check syntax without running" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss fmt" << Color::Reset << " <file.vs>           Format a Versscript file" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss version" << Color::Reset << "                 Show version" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss help" << Color::Reset << "                    Show this help" << std::endl;
+    std::cout << std::endl;
+    std::cout << Color::BWhite << "Options:" << Color::Reset << std::endl;
+    std::cout << "  " << Color::Yellow << "--dev" << Color::Reset << "              Enable developer mode (all permissions)" << std::endl;
+    std::cout << "  " << Color::Yellow << "--debug" << Color::Reset << "            Enable debug output" << std::endl;
+    std::cout << "  " << Color::Yellow << "--comment-mode" << Color::Reset << " <m> Set comment mode (python, java, lua, etc.)" << std::endl;
+    std::cout << "  " << Color::Yellow << "-O<level>" << Color::Reset << "          Optimization level (0-3) for compilation" << std::endl;
+    std::cout << "  " << Color::Yellow << "-key:value" << Color::Reset << "         Override settings (e.g., -ram:4096mb -instances:64)" << std::endl;
+    std::cout << std::endl;
+    std::cout << Color::BWhite << "Settings files" << Color::Reset << " (loaded in order, later overrides earlier):" << std::endl;
+    std::cout << "  " << Color::Dim << "~/.versscript/config.vconf   User global settings" << std::endl;
+    std::cout << "  ./versscript.vconf           Project settings" << std::endl;
+    std::cout << "  <settings:...> in script     Script-level settings" << std::endl;
+    std::cout << "  -key:value CLI args          CLI overrides (highest priority)" << Color::Reset << std::endl;
+    std::cout << std::endl;
+    std::cout << "File extensions: " << Color::Cyan << ".vs" << Color::Reset << ", " << Color::Cyan << ".verss" << Color::Reset << std::endl;
+}
+
+void runREPL() {
+    std::cout << Color::BCyan << BANNER << Color::Reset << std::endl;
+    std::cout << Color::BWhite << "Versscript" << Color::Reset
+              << " v" << Color::Green << VERSION << Color::Reset << " REPL" << std::endl;
+    std::cout << "Type " << Color::Yellow << "'exit'" << Color::Reset
+              << " or " << Color::Yellow << "'quit'" << Color::Reset
+              << " to exit, " << Color::Yellow << "'help'" << Color::Reset << " for commands" << std::endl;
+    std::cout << std::endl;
+    
+    Runtime runtime;
+    runtime.setOverridePerms(true); // REPL has all permissions
+    
+    std::string line;
+    int lineNum = 1;
+    
+    while (true) {
+        std::cout << Color::Green << "vs" << Color::Reset << ":" 
+                  << Color::Cyan << lineNum << Color::Reset << "> ";
+        if (!std::getline(std::cin, line)) break;
+        
+        if (line == "exit" || line == "quit") break;
+        if (line == "help") {
+            std::cout << Color::BWhite << "REPL Commands:" << Color::Reset << std::endl;
+            std::cout << "  " << Color::Cyan << "exit/quit" << Color::Reset << "   - Exit REPL" << std::endl;
+            std::cout << "  " << Color::Cyan << "clear" << Color::Reset << "       - Clear screen" << std::endl;
+            std::cout << "  " << Color::Cyan << "help" << Color::Reset << "        - Show this help" << std::endl;
+            std::cout << "  " << Color::Cyan << ".load <f>" << Color::Reset << "   - Load and run a file" << std::endl;
+            continue;
+        }
+        if (line == "clear") {
+#ifdef _WIN32
+            std::system("cls");
+#else
+            std::system("clear");
+#endif
+            continue;
+        }
+        if (line.substr(0, 6) == ".load ") {
+            std::string file = line.substr(6);
+            try {
+                runtime.executeFile(file);
+            } catch (const std::exception& e) {
+                std::cerr << Color::BRed << "Error" << Color::Reset << ": " << e.what() << std::endl;
+            }
+            continue;
+        }
+        if (line.empty()) {
+            lineNum++;
+            continue;
+        }
+        
+        try {
+            Lexer lexer(line, "<repl>");
+            auto tokens = lexer.tokenize();
+            Parser parser(tokens, "<repl>");
+            auto ast = parser.parse();
+            auto result = runtime.eval(ast, runtime.globalEnv());
+            if (result && result->type != ValueType::NONE) {
+                std::cout << Color::Gray << "=> " << Color::Reset << result->toString() << std::endl;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << Color::BRed << "Error" << Color::Reset << ": " << e.what() << std::endl;
+        }
+        
+        lineNum++;
+    }
+    
+    std::cout << Color::Dim << "Goodbye!" << Color::Reset << std::endl;
+}
+
+int runFile(const std::string& filename, bool devMode, bool debugMode,
+            const std::vector<std::pair<std::string, std::string>>& cliOverrides = {}) {
+    if (!std::filesystem::exists(filename)) {
+        std::cerr << Color::BRed << "Error" << Color::Reset << ": File not found: " << Color::Yellow << filename << Color::Reset << std::endl;
+        return 1;
+    }
+    
+    try {
+        Runtime runtime;
+        runtime.setDevMode(devMode);
+        if (devMode) {
+            runtime.setOverridePerms(true);
+        }
+        if (!cliOverrides.empty()) {
+            runtime.applyCliOverrides(cliOverrides);
+        }
+        runtime.executeFile(filename);
+        return 0;
+    } catch (const ParseError& e) {
+        std::cerr << "\033[1;31mSyntaxError\033[0m: " << e.what() << std::endl;
+        if (e.line > 0) {
+            // Try to show the offending line
+            std::ifstream src(filename);
+            if (src.is_open()) {
+                std::string line;
+                int lineNum = 0;
+                while (std::getline(src, line) && ++lineNum < e.line) {}
+                if (lineNum == e.line) {
+                    std::cerr << "  " << lineNum << " | " << line << std::endl;
+                    std::cerr << "  " << std::string(std::to_string(lineNum).size(), ' ') << " | ";
+                    int col = std::max(0, e.column - 1);
+                    std::cerr << std::string(col, ' ') << "\033[1;31m^\033[0m" << std::endl;
+                }
+            }
+        }
+        return 1;
+    } catch (const std::runtime_error& e) {
+        std::string msg = e.what();
+        // Categorize the error based on message content
+        std::string prefix = "\033[1;31mError\033[0m";
+        if (msg.find("Undefined variable") != std::string::npos || 
+            msg.find("is not a") != std::string::npos) {
+            prefix = "\033[1;31mReferenceError\033[0m";
+        } else if (msg.find("Cannot open") != std::string::npos || 
+                   msg.find("not found") != std::string::npos ||
+                   msg.find("Cannot open module") != std::string::npos) {
+            prefix = "\033[1;31mModuleError\033[0m";
+        } else if (msg.find("Permission") != std::string::npos || 
+                   msg.find("permission") != std::string::npos ||
+                   msg.find("not permitted") != std::string::npos) {
+            prefix = "\033[1;31mPermissionError\033[0m";
+        } else if (msg.find("Division by zero") != std::string::npos || 
+                   msg.find("Modulo by zero") != std::string::npos) {
+            prefix = "\033[1;31mMathError\033[0m";
+        } else if (msg.find("type") != std::string::npos || 
+                   msg.find("not a function") != std::string::npos ||
+                   msg.find("not a class") != std::string::npos) {
+            prefix = "\033[1;31mTypeError\033[0m";
+        } else if (msg.find("Infinite loop") != std::string::npos ||
+                   msg.find("exceeded") != std::string::npos) {
+            prefix = "\033[1;31mRuntimeError\033[0m";
+        } else if (msg.find("Community module") != std::string::npos ||
+                   msg.find("import") != std::string::npos ||
+                   msg.find("Install it with") != std::string::npos) {
+            prefix = "\033[1;31mImportError\033[0m";
+        } else if (msg.find("settings") != std::string::npos ||
+                   msg.find("<settings:") != std::string::npos) {
+            prefix = "\033[1;31mConfigError\033[0m";
+        }
+        std::cerr << prefix << ": " << msg << std::endl;
+        return 1;
+    } catch (const std::exception& e) {
+        std::cerr << "\033[1;31mFatalError\033[0m: " << e.what() << std::endl;
+        return 1;
+    }
+}
+
+int checkFile(const std::string& filename) {
+    if (!std::filesystem::exists(filename)) {
+        std::cerr << "Error: File not found: " << filename << std::endl;
+        return 1;
+    }
+    
+    try {
+        std::ifstream file(filename);
+        std::string source((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+        
+        Lexer lexer(source, filename);
+        auto tokens = lexer.tokenize();
+        Parser parser(tokens, filename);
+        auto ast = parser.parse();
+        
+        std::cout << Color::BGreen << "\xe2\x9c\x93" << Color::Reset << " Syntax OK: " << Color::Cyan << filename << Color::Reset << std::endl;
+        return 0;
+    } catch (const ParseError& e) {
+        std::cerr << "\033[1;31mSyntaxError\033[0m: " << e.what() << std::endl;
+        if (e.line > 0) {
+            std::ifstream src(filename);
+            if (src.is_open()) {
+                std::string line;
+                int lineNum = 0;
+                while (std::getline(src, line) && ++lineNum < e.line) {}
+                if (lineNum == e.line) {
+                    std::cerr << "  " << lineNum << " | " << line << std::endl;
+                    std::cerr << "  " << std::string(std::to_string(lineNum).size(), ' ') << " | ";
+                    int col = std::max(0, e.column - 1);
+                    std::cerr << std::string(col, ' ') << "\033[1;31m^\033[0m" << std::endl;
+                }
+            }
+        }
+        return 1;
+    } catch (const std::exception& e) {
+        std::cerr << "\033[1;31mError\033[0m: " << e.what() << std::endl;
+        return 1;
+    }
+}
+
+int compileFile(const std::string& inputFile, const std::string& outputFile, 
+                int optLevel, const std::string& mode, bool noWindow) {
+    Compiler compiler;
+    compiler.setOptimization(optLevel);
+    compiler.setMode(mode);
+    compiler.setNoWindow(noWindow);
+    
+    if (compiler.compile(inputFile, outputFile)) {
+        return 0;
+    } else {
+        for (auto& err : compiler.errors()) {
+            std::cerr << err << std::endl;
+        }
+        return 1;
+    }
+}
+
+// ========================= Obfuscate File =========================
+int obfuscateFile(const std::string& inputFile, const std::string& outputFile,
+                  bool renameVars, bool encodeStrings, bool deadCode) {
+    namespace fs = std::filesystem;
+    
+    if (!fs::exists(inputFile)) {
+        std::cerr << Color::BRed << "Error" << Color::Reset << ": File not found: " << inputFile << std::endl;
+        return 1;
+    }
+    
+    // Read source
+    std::ifstream in(inputFile);
+    if (!in.is_open()) {
+        std::cerr << Color::BRed << "Error" << Color::Reset << ": Cannot open " << inputFile << std::endl;
+        return 1;
+    }
+    std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    
+    // Use the runtime to access the obfuscate module
+    try {
+        Runtime runtime;
+        runtime.setDevMode(true);
+        runtime.setOverridePerms(true);
+        
+        // Get the obfuscate module from the environment
+        auto env = runtime.globalEnv();
+        auto obfMod = env->get("obfuscate");
+        if (!obfMod || obfMod->type != ValueType::OBJECT) {
+            std::cerr << Color::BRed << "Error" << Color::Reset << ": Obfuscate module not available" << std::endl;
+            return 1;
+        }
+        
+        // Call obfuscate.code(source, options)
+        auto codeFn = obfMod->objectValue["code"];
+        if (!codeFn || codeFn->type != ValueType::NATIVE_FUNCTION) {
+            std::cerr << Color::BRed << "Error" << Color::Reset << ": obfuscate.code function not available" << std::endl;
+            return 1;
+        }
+        
+        auto opts = Value::makeObject();
+        opts->objectValue["renameVars"] = Value::makeBool(renameVars);
+        opts->objectValue["encodeStrings"] = Value::makeBool(encodeStrings);
+        opts->objectValue["deadCode"] = Value::makeBool(deadCode);
+        
+        auto result = codeFn->nativeFunc({Value::makeString(source), opts});
+        std::string obfuscated = result->toString();
+        
+        // Write output
+        std::ofstream out(outputFile);
+        if (!out.is_open()) {
+            std::cerr << Color::BRed << "Error" << Color::Reset << ": Cannot write to " << outputFile << std::endl;
+            return 1;
+        }
+        out << obfuscated;
+        out.close();
+        
+        std::cout << Color::BGreen << "\xe2\x9c\x93" << Color::Reset << " Obfuscated: " << inputFile << std::endl;
+        std::cout << "  Output: " << Color::Cyan << outputFile << Color::Reset << std::endl;
+        std::cout << "  Size: " << source.size() << " -> " << obfuscated.size() << " bytes" << std::endl;
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << Color::BRed << "Error" << Color::Reset << ": " << e.what() << std::endl;
+        return 1;
+    }
+}
+
+// ========================= Run Project Script =========================
+// Reads verscript_config.json and runs the named script
+int runProjectScript(const std::string& scriptName) {
+    if (!std::filesystem::exists("verscript_config.json")) {
+        std::cerr << Color::BRed << "Error" << Color::Reset 
+                  << ": No verscript_config.json found. Run " 
+                  << Color::BCyan << "verss init" << Color::Reset << " first." << std::endl;
+        return 1;
+    }
+    
+    std::ifstream f("verscript_config.json");
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    
+    // Simple JSON parse for "scripts" > scriptName
+    // Find "scripts" object
+    auto scriptsPos = content.find("\"scripts\"");
+    if (scriptsPos == std::string::npos) {
+        std::cerr << Color::BRed << "Error" << Color::Reset << ": No scripts section in verscript_config.json" << std::endl;
+        return 1;
+    }
+    
+    // Find the script name within scripts
+    std::string key = "\"" + scriptName + "\"";
+    auto keyPos = content.find(key, scriptsPos);
+    if (keyPos == std::string::npos) {
+        std::cerr << Color::BRed << "Error" << Color::Reset << ": Script '" << scriptName << "' not found in verscript_config.json" << std::endl;
+        
+        // List available scripts
+        std::cerr << Color::BWhite << "Available scripts:" << Color::Reset << std::endl;
+        auto bracePos = content.find('{', scriptsPos + 9);
+        if (bracePos != std::string::npos) {
+            int depth = 1;
+            size_t i = bracePos + 1;
+            while (i < content.size() && depth > 0) {
+                if (content[i] == '{') depth++;
+                else if (content[i] == '}') depth--;
+                else if (content[i] == '"' && depth == 1) {
+                    size_t end = content.find('"', i + 1);
+                    if (end != std::string::npos) {
+                        std::string name = content.substr(i + 1, end - i - 1);
+                        // Check if this is a key (followed by :)
+                        size_t after = content.find_first_not_of(" \t\n\r", end + 1);
+                        if (after != std::string::npos && content[after] == ':') {
+                            std::cerr << "  " << Color::BCyan << name << Color::Reset << std::endl;
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                i++;
+            }
+        }
+        return 1;
+    }
+    
+    // Extract the command value
+    auto colonPos = content.find(':', keyPos + key.size());
+    if (colonPos == std::string::npos) return 1;
+    auto valueStart = content.find('"', colonPos + 1);
+    if (valueStart == std::string::npos) return 1;
+    auto valueEnd = content.find('"', valueStart + 1);
+    if (valueEnd == std::string::npos) return 1;
+    
+    std::string command = content.substr(valueStart + 1, valueEnd - valueStart - 1);
+    
+    std::cout << Color::Dim << "$ " << command << Color::Reset << std::endl;
+    
+    // Execute the command via system()
+    return system(command.c_str());
+}
+
+int initProject() {
+    namespace fs = std::filesystem;
+    
+    // Check if already initialized
+    if (fs::exists("verscript_config.json")) {
+        std::cerr << "Project already initialized (verscript_config.json exists)" << std::endl;
+        return 1;
+    }
+    
+    std::string name, version, description, author, main, license;
+    
+    // Get current directory name as default project name
+    std::string dirName = fs::current_path().filename().string();
+    
+    std::cout << Color::BCyan << BANNER << Color::Reset << std::endl;
+    std::cout << Color::BWhite << "Versscript Project Initializer" << Color::Reset << std::endl;
+    std::cout << "Press Enter to accept defaults shown in " << Color::Dim << "[brackets]" << Color::Reset << std::endl;
+    std::cout << std::endl;
+    
+    std::cout << Color::BWhite << "Project name" << Color::Reset << " [" << Color::Dim << dirName << Color::Reset << "]: ";
+    std::getline(std::cin, name);
+    if (name.empty()) name = dirName;
+    
+    std::cout << Color::BWhite << "Version" << Color::Reset << " [" << Color::Dim << "1.0.0" << Color::Reset << "]: ";
+    std::getline(std::cin, version);
+    if (version.empty()) version = "1.0.0";
+    
+    std::cout << Color::BWhite << "Description" << Color::Reset << ": ";
+    std::getline(std::cin, description);
+    
+    std::cout << Color::BWhite << "Entry point" << Color::Reset << " [" << Color::Dim << "main.vs" << Color::Reset << "]: ";
+    std::getline(std::cin, main);
+    if (main.empty()) main = "main.vs";
+    
+    std::cout << Color::BWhite << "Author" << Color::Reset << ": ";
+    std::getline(std::cin, author);
+    
+    std::cout << Color::BWhite << "License" << Color::Reset << " [" << Color::Dim << "MIT" << Color::Reset << "]: ";
+    std::getline(std::cin, license);
+    if (license.empty()) license = "MIT";
+    
+    // Write verscript_config.json
+    std::ofstream config("verscript_config.json");
+    config << "{\n";
+    config << "  \"name\": \"" << name << "\",\n";
+    config << "  \"version\": \"" << version << "\",\n";
+    config << "  \"description\": \"" << description << "\",\n";
+    config << "  \"main\": \"" << main << "\",\n";
+    config << "  \"author\": \"" << author << "\",\n";
+    config << "  \"license\": \"" << license << "\",\n";
+    config << "  \"commentMode\": \"versscript\",\n";
+    config << "  \"dependencies\": {},\n";
+    config << "  \"scripts\": {\n";
+    config << "    \"start\": \"verss run " << main << "\",\n";
+    config << "    \"build\": \"verss compile " << main << " --independent\",\n";
+    config << "    \"check\": \"verss check " << main << "\",\n";
+    config << "    \"obfuscate\": \"verss obfuscate " << main << " -o " << fs::path(main).stem().string() << ".obf" << fs::path(main).extension().string() << "\"\n";
+    config << "  }\n";
+    config << "}\n";
+    config.close();
+    
+    // Write .env file
+    std::ofstream envFile(".env");
+    envFile << "# Environment variables for " << name << "\n";
+    envFile << "# Access in scripts with env.get(\"KEY\")\n";
+    envFile << "\n";
+    envFile << "APP_NAME=" << name << "\n";
+    envFile << "APP_ENV=development\n";
+    envFile << "DEBUG=false\n";
+    envFile.close();
+    
+    // Write main entry point if it doesn't exist
+    if (!fs::exists(main)) {
+        std::ofstream mainFile(main);
+        mainFile << "// " << name << " - Versscript Project\n";
+        mainFile << "// Version: " << version << "\n";
+        mainFile << "\n";
+        mainFile << "var appName = env.get(\"APP_NAME\")\n";
+        mainFile << "println(\"Hello from \" + appName + \"!\")\n";
+        mainFile.close();
+    }
+    
+    // Create vs_modules directory for community modules
+    if (!fs::exists("vs_modules")) {
+        fs::create_directory("vs_modules");
+    }
+    
+    std::cout << std::endl << Color::BGreen << "\xe2\x9c\x93" << Color::Reset << " Project initialized successfully!" << std::endl;
+    std::cout << std::endl << Color::BWhite << "Created:" << Color::Reset << std::endl;
+    std::cout << "  " << Color::Cyan << "verscript_config.json" << Color::Reset << "   Project configuration" << std::endl;
+    std::cout << "  " << Color::Cyan << ".env" << Color::Reset << "                    Environment variables" << std::endl;
+    if (!fs::exists(main) || main == "main.vs") {
+        std::cout << "  " << Color::Cyan << main << Color::Reset << "                 Entry point" << std::endl;
+    }
+    std::cout << "  " << Color::Cyan << "vs_modules/" << Color::Reset << "             Community modules directory" << std::endl;
+    std::cout << std::endl << "Run your project with: " << Color::BCyan << "verss run " << main << Color::Reset << std::endl;
+    
+    return 0;
+}
+
+// Check if this executable has an embedded Versscript appended to it
+
+int installModule(const std::string& moduleSpec) {
+    namespace fs = std::filesystem;
+    
+    // Parse @author:modulename
+    std::string spec = moduleSpec;
+    if (spec.empty() || spec[0] != '@') {
+        std::cerr << "Error: Invalid module spec. Use: verss install @author:module" << std::endl;
+        return 1;
+    }
+    spec = spec.substr(1); // remove @
+    
+    auto colonPos = spec.find(':');
+    if (colonPos == std::string::npos) {
+        std::cerr << "Error: Invalid module spec. Use: verss install @author:module" << std::endl;
+        return 1;
+    }
+    
+    std::string author = spec.substr(0, colonPos);
+    std::string name = spec.substr(colonPos + 1);
+    
+    if (author.empty() || name.empty()) {
+        std::cerr << "Error: Author and module name cannot be empty" << std::endl;
+        return 1;
+    }
+    
+    // Create local vs_modules/@author/modulename/ structure
+    fs::path moduleDir = fs::path("vs_modules") / ("@" + author) / name;
+    
+    if (fs::exists(moduleDir / "main.vs")) {
+        std::cout << Color::Yellow << "\xe2\x9a\xa0" << Color::Reset << " Module @" << author << ":" << name << " already exists at " << Color::Cyan << moduleDir.string() << Color::Reset << std::endl;
+        return 0;
+    }
+    
+    // Create directory structure
+    fs::create_directories(moduleDir);
+    
+    // Create main.vs skeleton
+    std::ofstream mainFile(moduleDir / "main.vs");
+    mainFile << "// @" << author << ":" << name << " - Community Module\n";
+    mainFile << "// Created with: verss install @" << author << ":" << name << "\n";
+    mainFile << "\n";
+    mainFile << "<settings: commentMode=javascript>\n";
+    mainFile << "\n";
+    mainFile << "// Define your module exports here\n";
+    mainFile << "// Everything added to 'exports' will be available to importers\n";
+    mainFile << "\n";
+    mainFile << "exports.version = \"1.0.0\"\n";
+    mainFile << "exports.name = \"" << name << "\"\n";
+    mainFile << "\n";
+    mainFile << "// Example function:\n";
+    mainFile << "// exports.hello = func(name) {\n";
+    mainFile << "//     return \"Hello from " << name << ", \" + name + \"!\"\n";
+    mainFile << "// }\n";
+    mainFile.close();
+    
+    // Create module.json metadata
+    std::ofstream meta(moduleDir / "module.json");
+    meta << "{\n";
+    meta << "  \"name\": \"@" << author << ":" << name << "\",\n";
+    meta << "  \"version\": \"1.0.0\",\n";
+    meta << "  \"author\": \"" << author << "\",\n";
+    meta << "  \"description\": \"\",\n";
+    meta << "  \"main\": \"main.vs\",\n";
+    meta << "  \"permissions\": [],\n";
+    meta << "  \"dependencies\": {}\n";
+    meta << "}\n";
+    meta.close();
+    
+    std::cout << Color::BGreen << "\xe2\x9c\x93" << Color::Reset << " Module scaffold created: " << Color::Cyan << moduleDir.string() << "/" << Color::Reset << std::endl;
+    std::cout << std::endl;
+    std::cout << "  " << Color::BWhite << "Created:" << Color::Reset << std::endl;
+    std::cout << "    " << Color::Cyan << (moduleDir / "main.vs").string() << Color::Reset << "    Entry point" << std::endl;
+    std::cout << "    " << Color::Cyan << (moduleDir / "module.json").string() << Color::Reset << "  Metadata" << std::endl;
+    std::cout << std::endl;
+    std::cout << "  " << Color::BWhite << "Use in your scripts:" << Color::Reset << std::endl;
+    std::cout << "    " << Color::BCyan << "import @" << author << ":" << name << " -as " << name << Color::Reset << std::endl;
+    std::cout << std::endl;
+    std::cout << "  Edit " << Color::Cyan << (moduleDir / "main.vs").string() << Color::Reset << " to add your module code." << std::endl;
+    
+    return 0;
+}
+
+static bool tryRunEmbeddedScript(const char* exePath) {
+#ifdef _WIN32
+    char fullPath[MAX_PATH];
+    GetModuleFileNameA(NULL, fullPath, MAX_PATH);
+    
+    std::ifstream self(fullPath, std::ios::binary | std::ios::ate);
+    if (!self.is_open()) return false;
+    
+    auto fileSize = self.tellg();
+    if (fileSize < 16) return false;
+    
+    // Read trailer: last 16 bytes = [8-byte marker][4-byte scriptLen][4-byte magic]
+    self.seekg(-16, std::ios::end);
+    char trailer[16];
+    self.read(trailer, 16);
+    
+    // Check marker "VERSPACK" and magic 0x56455253
+    if (std::memcmp(trailer, "VERSPACK", 8) != 0) return false;
+    uint32_t scriptLen = *reinterpret_cast<uint32_t*>(trailer + 8);
+    uint32_t magic = *reinterpret_cast<uint32_t*>(trailer + 12);
+    if (magic != 0x56455253) return false;
+    
+    // Read the embedded script
+    auto scriptStart = (std::streamoff)fileSize - 16 - scriptLen;
+    if (scriptStart < 0) return false;
+    self.seekg(scriptStart);
+    std::string script(scriptLen, '\0');
+    self.read(script.data(), scriptLen);
+    self.close();
+    
+    // Execute the embedded script
+    try {
+        versscript::Runtime runtime;
+        runtime.setOverridePerms(true);
+        runtime.setSetting("__scriptPath__", std::string(fullPath));
+        
+        versscript::Lexer lexer(script, fullPath);
+        auto tokens = lexer.tokenize();
+        versscript::Parser parser(tokens, fullPath);
+        auto ast = parser.parse();
+        runtime.eval(ast, runtime.globalEnv());
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << std::endl;
+        return true; // Return true because we found embedded script, even if it errored
+    }
+#endif
+    return false;
+}
+
+int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    enableVirtualTerminal();
+#endif
+
+    // First: check if we are a packed executable with embedded script
+    if (tryRunEmbeddedScript(argv[0])) {
+        return 0;
+    }
+    
+    if (argc < 2) {
+        printHelp();
+        return 0;
+    }
+    
+    std::string command = argv[1];
+    bool devMode = false;
+    bool debugMode = false;
+    bool noWindow = false;
+    int optLevel = 0;
+    std::string outputFile;
+    std::string compileMode = "independent";
+    std::vector<std::pair<std::string, std::string>> cliOverrides;
+    
+    // Parse global flags
+    for (int i = 2; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "--dev") devMode = true;
+        else if (arg == "--debug") debugMode = true;
+        else if (arg == "-O0") optLevel = 0;
+        else if (arg == "-O1") optLevel = 1;
+        else if (arg == "-O2") optLevel = 2;
+        else if (arg == "-O3") optLevel = 3;
+        else if (arg == "--independent") compileMode = "independent";
+        else if (arg == "--dependent") compileMode = "dependent";
+        else if (arg == "--no-window") noWindow = true;
+        else if (arg == "-o" && i + 1 < argc) outputFile = argv[++i];
+        else if (arg[0] == '-' && arg.find(':') != std::string::npos) {
+            // CLI setting override: -key:value (e.g., -ram:4096mb -instances:64 -mode:dev)
+            auto colonPos = arg.find(':');
+            std::string key = arg.substr(1, colonPos - 1);
+            std::string val = arg.substr(colonPos + 1);
+            // Map common short names to settings keys
+            if (key == "ram") key = "ram.limit";
+            else if (key == "mode") {
+                // -mode:dev is a profile shortcut
+                key = "profile";
+            }
+            cliOverrides.push_back({key, val});
+        }
+    }
+    
+    // Handle commands
+    if (command == "help" || command == "--help" || command == "-h") {
+        printHelp();
+        return 0;
+    }
+    if (command == "version" || command == "--version" || command == "-v") {
+        std::cout << Color::BWhite << "Versscript" << Color::Reset << " v" << Color::Green << VERSION << Color::Reset << std::endl;
+        return 0;
+    }
+    if (command == "repl") {
+        runREPL();
+        return 0;
+    }
+    if (command == "init") {
+        return initProject();
+    }
+    if (command == "install") {
+        if (argc < 3) {
+            std::cerr << "Error: No module specified" << std::endl;
+            std::cerr << "Usage: verss install @author:module" << std::endl;
+            return 1;
+        }
+        return installModule(argv[2]);
+    }
+    if (command == "debug") {
+        // Debug Adapter mode — communicates via JSON lines over stdin/stdout
+        std::string filename;
+        for (int i = 2; i < argc; i++) {
+            std::string arg = argv[i];
+            if (arg[0] != '-') { filename = arg; break; }
+        }
+        if (filename.empty()) {
+            std::cerr << "Error: No input file specified" << std::endl;
+            std::cerr << "Usage: verss debug <file.vs>" << std::endl;
+            return 1;
+        }
+        if (!std::filesystem::exists(filename)) {
+            std::cerr << "Error: File not found: " << filename << std::endl;
+            return 1;
+        }
+
+        versscript::Debugger debugger;
+        try {
+            versscript::Runtime runtime;
+            runtime.setDevMode(true);
+            runtime.setOverridePerms(true);
+            runtime.setDebugger(&debugger);
+            if (!cliOverrides.empty()) {
+                runtime.applyCliOverrides(cliOverrides);
+            }
+
+            // Initialize debug protocol (waits for configurationDone)
+            debugger.run(filename);
+
+            // Execute the script with debug hooks active
+            runtime.executeFile(filename);
+
+            // Script finished — send terminated event
+            debugger.sendEvent("{\"event\":\"terminated\"}");
+            return 0;
+        } catch (const std::exception& e) {
+            // Send error as output and then terminated
+            debugger.sendOutput(std::string("Error: ") + e.what() + "\n", "stderr");
+            debugger.sendEvent("{\"event\":\"terminated\"}");
+            return 1;
+        }
+    }
+    if (command == "run") {
+        // Find first non-flag argument as filename
+        std::string filename;
+        for (int i = 2; i < argc; i++) {
+            std::string arg = argv[i];
+            if (arg[0] != '-') { filename = arg; break; }
+        }
+        if (filename.empty()) {
+            std::cerr << "Error: No input file specified" << std::endl;
+            std::cerr << "Usage: verss run <file.vs | scriptName>" << std::endl;
+            return 1;
+        }
+        // If it's a file, run it directly; otherwise treat as project script name
+        if (std::filesystem::exists(filename)) {
+            return runFile(filename, devMode, debugMode, cliOverrides);
+        }
+        // Try as project script
+        return runProjectScript(filename);
+    }
+    if (command == "obfuscate") {
+        std::string inputFile;
+        bool obfRename = true, obfStrings = true, obfDead = true;
+        for (int i = 2; i < argc; i++) {
+            std::string arg = argv[i];
+            if (arg == "--no-rename") obfRename = false;
+            else if (arg == "--no-strings") obfStrings = false;
+            else if (arg == "--no-deadcode") obfDead = false;
+            else if (arg == "-o" && i + 1 < argc) outputFile = argv[++i];
+            else if (arg[0] != '-') inputFile = arg;
+        }
+        if (inputFile.empty()) {
+            std::cerr << "Error: No input file specified" << std::endl;
+            std::cerr << "Usage: verss obfuscate <file.vs> [-o output.vs]" << std::endl;
+            return 1;
+        }
+        if (outputFile.empty()) {
+            auto p = std::filesystem::path(inputFile);
+            outputFile = (p.parent_path() / (p.stem().string() + ".obf" + p.extension().string())).string();
+        }
+        return obfuscateFile(inputFile, outputFile, obfRename, obfStrings, obfDead);
+    }
+    if (command == "check") {
+        if (argc < 3) {
+            std::cerr << "Error: No input file specified" << std::endl;
+            return 1;
+        }
+        return checkFile(argv[2]);
+    }
+    if (command == "compile") {
+        if (argc < 3) {
+            std::cerr << "Error: No input file specified" << std::endl;
+            std::cerr << "Usage: verss compile <file.vs> [-o output]" << std::endl;
+            return 1;
+        }
+        std::string input = argv[2];
+        if (outputFile.empty()) {
+            outputFile = std::filesystem::path(input).stem().string();
+        }
+        return compileFile(input, outputFile, optLevel, compileMode, noWindow);
+    }
+    
+    // If no command matches, try to run as file
+    if (std::filesystem::exists(command)) {
+        return runFile(command, devMode, debugMode, cliOverrides);
+    }
+    
+    std::cerr << Color::BRed << "Unknown command" << Color::Reset << ": " << command << std::endl;
+    std::cerr << "Run " << Color::BCyan << "'verss help'" << Color::Reset << " for usage information" << std::endl;
+    return 1;
+}

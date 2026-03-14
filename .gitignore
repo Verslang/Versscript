@@ -1,0 +1,40 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Build output
+build/*.obj
+build/*.exe
+build/*.pdb
+build/*.ilk
+build/*.exp
+build/*.lib
+
+# VS / MSVC temp files
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.suo
+*.user
+*.sln.docstates
+.vs/
+
+# Temp files
+*.tmp
+.verss_obf_tmp_*
+err.txt
+err_obf.txt
+out.txt
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Node modules (installer-app, docs-site, vscode-extension)
+node_modules/
+
+# VSIX packages
+*.vsix
