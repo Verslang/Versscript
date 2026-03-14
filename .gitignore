@@ -58,5 +58,8 @@ installer/*.rc
 #cmake build files
 cmake-build/
 
+#don't track docs site 
+docs-site/
+
 # VSIX packages
 *.vsix
