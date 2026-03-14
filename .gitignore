@@ -36,5 +36,10 @@ Desktop.ini
 # Node modules (installer-app, docs-site, vscode-extension)
 node_modules/
 
+# ai files
+propmt.md
+VERSSCRIPT_AI_CONTEXT.md
+
+
 # VSIX packages
 *.vsix
