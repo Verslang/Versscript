@@ -1,0 +1,15 @@
+D:\01. Leonard\Downloads\Versscript\src\main.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\main.obj
+D:\01. Leonard\Downloads\Versscript\src\lexer\lexer.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\lexer.obj
+D:\01. Leonard\Downloads\Versscript\src\parser\parser.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\parser.obj
+D:\01. Leonard\Downloads\Versscript\src\runtime\value.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\value.obj
+D:\01. Leonard\Downloads\Versscript\src\runtime\environment.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\environment.obj
+D:\01. Leonard\Downloads\Versscript\src\runtime\runtime.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\runtime.obj
+D:\01. Leonard\Downloads\Versscript\src\builtins\builtins.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\builtins.obj
+D:\01. Leonard\Downloads\Versscript\src\modules\module_loader.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\module_loader.obj
+D:\01. Leonard\Downloads\Versscript\src\modules\extended_modules.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\extended_modules.obj
+D:\01. Leonard\Downloads\Versscript\src\memory\memory_manager.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\memory_manager.obj
+D:\01. Leonard\Downloads\Versscript\src\permissions\permissions.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\permissions.obj
+D:\01. Leonard\Downloads\Versscript\src\security\sandbox.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\sandbox.obj
+D:\01. Leonard\Downloads\Versscript\src\instances\instance_manager.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\instance_manager.obj
+D:\01. Leonard\Downloads\Versscript\src\compiler\compiler.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\compiler.obj
+D:\01. Leonard\Downloads\Versscript\src\debugger\debugger.cpp;D:\01. Leonard\Downloads\Versscript\cmake-build\verss.dir\Release\debugger.obj
