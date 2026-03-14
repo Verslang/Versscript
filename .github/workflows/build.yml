@@ -1,0 +1,172 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build
+        run: |
+          mkdir -p build
+          cl /std:c++20 /EHsc /O2 /I "src" /D_USE_MATH_DEFINES /DNOMINMAX /DVERSSCRIPT_WINDOWS `
+            src/main.cpp `
+            src/lexer/lexer.cpp `
+            src/parser/parser.cpp `
+            src/runtime/runtime.cpp `
+            src/runtime/environment.cpp `
+            src/runtime/value.cpp `
+            src/builtins/builtins.cpp `
+            src/modules/module_loader.cpp `
+            src/modules/extended_modules.cpp `
+            src/memory/memory_manager.cpp `
+            src/permissions/permissions.cpp `
+            src/security/sandbox.cpp `
+            src/instances/instance_manager.cpp `
+            src/compiler/compiler.cpp `
+            src/debugger/debugger.cpp `
+            /Fe:"build/verss.exe" /Fo:"build/" `
+            ws2_32.lib bcrypt.lib psapi.lib user32.lib gdi32.lib shell32.lib
+
+      - name: Package
+        run: |
+          mkdir versscript-windows-x64
+          cp build/verss.exe versscript-windows-x64/
+          mkdir -p versscript-windows-x64/modules
+          if (Test-Path src/vsnativemodules) {
+            cp src/vsnativemodules/* versscript-windows-x64/modules/ -Recurse
+          }
+          if (Test-Path examples) {
+            cp -Recurse examples versscript-windows-x64/examples
+          }
+          if (Test-Path docs) {
+            cp -Recurse docs versscript-windows-x64/docs
+          }
+          cp installer/install-windows2.bat versscript-windows-x64/install.bat
+          Compress-Archive -Path versscript-windows-x64 -DestinationPath versscript-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: versscript-windows-x64
+          path: versscript-windows-x64.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake
+
+      - name: Build
+        run: |
+          mkdir build-release && cd build-release
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20
+          make -j$(nproc)
+
+      - name: Package
+        run: |
+          mkdir -p versscript-linux-x64/bin
+          cp build-release/verss versscript-linux-x64/bin/
+          chmod +x versscript-linux-x64/bin/verss
+          mkdir -p versscript-linux-x64/modules
+          cp -r src/vsnativemodules/* versscript-linux-x64/modules/ 2>/dev/null || true
+          cp -r examples versscript-linux-x64/examples 2>/dev/null || true
+          cp -r docs versscript-linux-x64/docs 2>/dev/null || true
+          cp installer/install-linux.sh versscript-linux-x64/install.sh
+          chmod +x versscript-linux-x64/install.sh
+          tar -czf versscript-linux-x64.tar.gz versscript-linux-x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: versscript-linux-x64
+          path: versscript-linux-x64.tar.gz
+
+  build-macos-intel:
+    runs-on: macos-13
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          mkdir build-release && cd build-release
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20
+          make -j$(sysctl -n hw.ncpu)
+
+      - name: Package
+        run: |
+          mkdir -p versscript-macos-x64/bin
+          cp build-release/verss versscript-macos-x64/bin/
+          chmod +x versscript-macos-x64/bin/verss
+          mkdir -p versscript-macos-x64/modules
+          cp -r src/vsnativemodules/* versscript-macos-x64/modules/ 2>/dev/null || true
+          cp -r examples versscript-macos-x64/examples 2>/dev/null || true
+          cp -r docs versscript-macos-x64/docs 2>/dev/null || true
+          cp installer/install-mac.sh versscript-macos-x64/install.sh
+          chmod +x versscript-macos-x64/install.sh
+          tar -czf versscript-macos-x64.tar.gz versscript-macos-x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: versscript-macos-x64
+          path: versscript-macos-x64.tar.gz
+
+  build-macos-arm:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          mkdir build-release && cd build-release
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20
+          make -j$(sysctl -n hw.ncpu)
+
+      - name: Package
+        run: |
+          mkdir -p versscript-macos-arm64/bin
+          cp build-release/verss versscript-macos-arm64/bin/
+          chmod +x versscript-macos-arm64/bin/verss
+          mkdir -p versscript-macos-arm64/modules
+          cp -r src/vsnativemodules/* versscript-macos-arm64/modules/ 2>/dev/null || true
+          cp -r examples versscript-macos-arm64/examples 2>/dev/null || true
+          cp -r docs versscript-macos-arm64/docs 2>/dev/null || true
+          cp installer/install-mac.sh versscript-macos-arm64/install.sh
+          chmod +x versscript-macos-arm64/install.sh
+          tar -czf versscript-macos-arm64.tar.gz versscript-macos-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: versscript-macos-arm64
+          path: versscript-macos-arm64.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux, build-macos-intel, build-macos-arm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            versscript-windows-x64.zip
+            versscript-linux-x64.tar.gz
+            versscript-macos-x64.tar.gz
+            versscript-macos-arm64.tar.gz

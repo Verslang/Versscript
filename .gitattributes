@@ -1,0 +1,13 @@
+# Versscript Language Detection
+# Tell GitHub Linguist that .vs files are Versscript, not GLSL
+*.vs linguist-language=Versscript
+*.verss linguist-language=Versscript
+*.vsbin linguist-detectable=false
+
+# Vendored / generated — exclude from language stats
+build/** linguist-vendored
+installer/VersscriptSetup.exe linguist-vendored
+vscode-extension/*.vsix linguist-vendored
+vscode-extension/debugAdapter.js linguist-generated
+*.obj linguist-vendored
+*.exe linguist-vendored
