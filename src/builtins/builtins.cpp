@@ -999,6 +999,15 @@ void Builtins::registerArray(std::shared_ptr<Environment> env, Runtime* rt) {
             args[0]->arrayValue.clear();
             return args[0];
         }},
+        {"join", [](std::vector<ValuePtr> args) -> ValuePtr {
+            std::string delim = args.size() > 1 ? args[1]->toString() : ",";
+            std::string result;
+            for (size_t i = 0; i < args[0]->arrayValue.size(); i++) {
+                if (i > 0) result += delim;
+                result += args[0]->arrayValue[i]->toString();
+            }
+            return Value::makeString(result);
+        }},
     });
 }
 
@@ -1421,6 +1430,28 @@ void Builtins::registerSystem(std::shared_ptr<Environment> env, Runtime* rt) {
             throw std::runtime_error(msg);
         }
         return Value::makeNone();
+    });
+
+    defineFunc(env, "length", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeInt(0);
+        auto& v = args[0];
+        if (v->type == ValueType::STRING) return Value::makeInt(v->stringValue.size());
+        if (v->type == ValueType::ARRAY) return Value::makeInt(v->arrayValue.size());
+        if (v->type == ValueType::OBJECT || v->type == ValueType::HASHMAP)
+            return Value::makeInt(v->objectValue.size());
+        return Value::makeInt(0);
+    });
+
+    auto parseFloatFn = [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeFloat(0);
+        return Value::makeFloat(args[0]->toNumber());
+    };
+    defineFunc(env, "parseFloat", parseFloatFn);
+    defineFunc(env, "toNumber", parseFloatFn);
+
+    defineFunc(env, "parseInt", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeInt(0);
+        return Value::makeInt(args[0]->toInt());
     });
 
     defineFunc(env, "typeof", [](std::vector<ValuePtr> args) -> ValuePtr {

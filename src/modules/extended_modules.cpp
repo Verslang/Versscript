@@ -1278,9 +1278,10 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
 
 // ==================== 31-50: String/Text processing modules ====================
 
-// 31. string (extended)
+// 31. string (extended) — merge into existing string namespace
 {
-    auto mod = makeModule();
+    auto existing = env->get("string");
+    auto mod = (existing && existing->type == ValueType::OBJECT) ? existing : makeModule();
     defFn(mod, "capitalize", [](std::vector<ValuePtr> args) -> ValuePtr {
         std::string s = args[0]->toString();
         if (!s.empty()) s[0] = (char)std::toupper(s[0]);
@@ -1391,7 +1392,7 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         return Value::makeString(tmpl);
     });
     env->define("str", mod);
-    env->define("string", mod);
+    if (!existing) env->define("string", mod);
     env->define("text", mod);
 }
 
