@@ -55,6 +55,8 @@ installer/*.rc
 #icons
 /vscode-extension/icons/
 
+#cmake build files
+cmake-build/
 
 # VSIX packages
 *.vsix
