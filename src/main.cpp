@@ -451,7 +451,7 @@ int runProjectScript(const std::string& scriptName) {
     return system(command.c_str());
 }
 
-int initProject() {
+int initProject(bool isModule = false) {
     namespace fs = std::filesystem;
     
     // Check if already initialized
@@ -466,11 +466,15 @@ int initProject() {
     std::string dirName = fs::current_path().filename().string();
     
     std::cout << Color::BCyan << BANNER << Color::Reset << std::endl;
-    std::cout << Color::BWhite << "Versscript Project Initializer" << Color::Reset << std::endl;
+    if (isModule) {
+        std::cout << Color::BWhite << "Versscript Module Project Initializer" << Color::Reset << std::endl;
+    } else {
+        std::cout << Color::BWhite << "Versscript Project Initializer" << Color::Reset << std::endl;
+    }
     std::cout << "Press Enter to accept defaults shown in " << Color::Dim << "[brackets]" << Color::Reset << std::endl;
     std::cout << std::endl;
     
-    std::cout << Color::BWhite << "Project name" << Color::Reset << " [" << Color::Dim << dirName << Color::Reset << "]: ";
+    std::cout << Color::BWhite << (isModule ? "Module name" : "Project name") << Color::Reset << " [" << Color::Dim << dirName << Color::Reset << "]: ";
     std::getline(std::cin, name);
     if (name.empty()) name = dirName;
     
@@ -501,7 +505,10 @@ int initProject() {
     config << "  \"main\": \"" << main << "\",\n";
     config << "  \"author\": \"" << author << "\",\n";
     config << "  \"license\": \"" << license << "\",\n";
-    config << "  \"commentMode\": \"versscript\",\n";
+    if (isModule) {
+        config << "  \"type\": \"module\",\n";
+    }
+    config << "  \"commentMode\": \"javascript\",\n";
     config << "  \"dependencies\": {},\n";
     config << "  \"scripts\": {\n";
     config << "    \"start\": \"verss run " << main << "\",\n";
@@ -525,28 +532,79 @@ int initProject() {
     // Write main entry point if it doesn't exist
     if (!fs::exists(main)) {
         std::ofstream mainFile(main);
-        mainFile << "// " << name << " - Versscript Project\n";
-        mainFile << "// Version: " << version << "\n";
-        mainFile << "\n";
-        mainFile << "var appName = env.get(\"APP_NAME\")\n";
-        mainFile << "println(\"Hello from \" + appName + \"!\")\n";
+        if (isModule) {
+            mainFile << "// " << name << " - Versscript Native Module\n";
+            mainFile << "// Version: " << version << "\n";
+            mainFile << "\n";
+            mainFile << "<settings: commentMode=javascript>\n";
+            mainFile << "\n";
+            mainFile << "/// @module " << name << "\n";
+            mainFile << "/// @description " << (description.empty() ? "A Versscript native module" : description) << "\n";
+            mainFile << "/// @version " << version << "\n";
+            mainFile << "\n";
+            mainFile << "// Import sub-modules and re-export everything\n";
+            mainFile << "// var myFeature = require(\"./myFeature\")\n";
+            mainFile << "\n";
+            mainFile << "// Metadata for VS Code autocomplete (optional)\n";
+            mainFile << "var __meta__ = {\n";
+            mainFile << "    module: \"" << (description.empty() ? name : description) << "\",\n";
+            mainFile << "    exports: {\n";
+            mainFile << "        // FunctionName: { type: \"function\", params: \"(arg1, arg2)\", returns: \"type\", desc: \"Description\" }\n";
+            mainFile << "    }\n";
+            mainFile << "}\n";
+            mainFile << "\n";
+            mainFile << "/// Example exported function\n";
+            mainFile << "/// @param name string - Name to greet\n";
+            mainFile << "/// @returns string - Greeting message\n";
+            mainFile << "func hello(name) {\n";
+            mainFile << "    return \"Hello from " << name << ", \" + name + \"!\"\n";
+            mainFile << "}\n";
+            mainFile << "\n";
+            mainFile << "// Export your module's public API\n";
+            mainFile << "exports.hello = hello\n";
+        } else {
+            mainFile << "// " << name << " - Versscript Project\n";
+            mainFile << "// Version: " << version << "\n";
+            mainFile << "\n";
+            mainFile << "var appName = env.get(\"APP_NAME\")\n";
+            mainFile << "println(\"Hello from \" + appName + \"!\")\n";
+        }
         mainFile.close();
     }
     
-    // Create vs_modules directory for community modules
-    if (!fs::exists("vs_modules")) {
-        fs::create_directory("vs_modules");
+    // Create vs_modules directory for community modules (regular projects only)
+    if (!isModule) {
+        if (!fs::exists("vs_modules")) {
+            fs::create_directory("vs_modules");
+        }
     }
     
-    std::cout << std::endl << Color::BGreen << "\xe2\x9c\x93" << Color::Reset << " Project initialized successfully!" << std::endl;
+    std::cout << std::endl << Color::BGreen << "\xe2\x9c\x93" << Color::Reset;
+    if (isModule) {
+        std::cout << " Module project initialized successfully!" << std::endl;
+    } else {
+        std::cout << " Project initialized successfully!" << std::endl;
+    }
     std::cout << std::endl << Color::BWhite << "Created:" << Color::Reset << std::endl;
     std::cout << "  " << Color::Cyan << "verscript_config.json" << Color::Reset << "   Project configuration" << std::endl;
     std::cout << "  " << Color::Cyan << ".env" << Color::Reset << "                    Environment variables" << std::endl;
     if (!fs::exists(main) || main == "main.vs") {
         std::cout << "  " << Color::Cyan << main << Color::Reset << "                 Entry point" << std::endl;
     }
-    std::cout << "  " << Color::Cyan << "vs_modules/" << Color::Reset << "             Community modules directory" << std::endl;
-    std::cout << std::endl << "Run your project with: " << Color::BCyan << "verss run " << main << Color::Reset << std::endl;
+    if (!isModule) {
+        std::cout << "  " << Color::Cyan << "vs_modules/" << Color::Reset << "             Community modules directory" << std::endl;
+    }
+    if (isModule) {
+        std::cout << std::endl << Color::BWhite << "Module structure:" << Color::Reset << std::endl;
+        std::cout << "  " << Color::Yellow << name << "/" << Color::Reset << std::endl;
+        std::cout << "    " << Color::Cyan << "main.vs" << Color::Reset << "              Entry point (re-exports everything)" << std::endl;
+        std::cout << "    " << Color::Cyan << "feature.vs" << Color::Reset << "           Sub-module (one per feature)" << std::endl;
+        std::cout << std::endl << "Use " << Color::BCyan << "require(\"./feature\")" << Color::Reset << " in main.vs to load sub-modules" << std::endl;
+        std::cout << "Use " << Color::BCyan << "exports.X = Y" << Color::Reset << " to export from each file" << std::endl;
+        std::cout << "Use " << Color::BCyan << "///" << Color::Reset << " doc comments for VS Code autocomplete" << std::endl;
+    } else {
+        std::cout << std::endl << "Run your project with: " << Color::BCyan << "verss run " << main << Color::Reset << std::endl;
+    }
     
     return 0;
 }
@@ -751,7 +809,12 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     if (command == "init") {
-        return initProject();
+        bool isModule = false;
+        for (int i = 2; i < argc; i++) {
+            std::string arg = argv[i];
+            if (arg == "--module" || arg == "-m") isModule = true;
+        }
+        return initProject(isModule);
     }
     if (command == "install") {
         if (argc < 3) {

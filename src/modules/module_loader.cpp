@@ -287,10 +287,25 @@ ValuePtr ModuleLoader::loadNativeModule(const std::string& name, std::shared_ptr
     
     for (const auto& dir : searchDirs) {
         fs::path modulePath;
+        // Check for single-file module first
         if (fs::exists(dir / (name + ".vs")))
             modulePath = dir / (name + ".vs");
         else if (fs::exists(dir / (name + ".verss")))
             modulePath = dir / (name + ".verss");
+        // Check for folder-based module (main.vs / index.vs entry point)
+        else if (fs::is_directory(dir / name)) {
+            auto folderDir = dir / name;
+            if (fs::exists(folderDir / "main.vs"))
+                modulePath = folderDir / "main.vs";
+            else if (fs::exists(folderDir / "index.vs"))
+                modulePath = folderDir / "index.vs";
+            else if (fs::exists(folderDir / "main.verss"))
+                modulePath = folderDir / "main.verss";
+            else if (fs::exists(folderDir / "index.verss"))
+                modulePath = folderDir / "index.verss";
+            else
+                continue;
+        }
         else
             continue;
         
@@ -339,15 +354,54 @@ ValuePtr ModuleLoader::loadNativeModule(const std::string& name, std::shared_ptr
         auto ast = parser.parse();
         
         // Execute in a child environment of the caller's global env
-        // so closures can access builtins (__httpRequest, json, file, etc.)
         auto moduleEnv = env->createChild();
+        
+        // Inject exports and module objects (supports both exports.X and module.exports patterns)
+        auto moduleExports = Value::makeObject();
+        auto moduleObjWrapper = Value::makeObject();
+        moduleObjWrapper->objectValue["exports"] = moduleExports;
+        moduleEnv->define("exports", moduleExports);
+        moduleEnv->define("module", moduleObjWrapper);
+        
+        // Set __scriptPath__ so require() inside the module resolves relative paths correctly
+        std::string savedPath;
+        if (runtime_) {
+            savedPath = runtime_->getSetting("__scriptPath__");
+            runtime_->setSetting("__scriptPath__", pathStr);
+        }
+        
         runtime_->eval(ast, moduleEnv);
         
-        // Collect all names defined by the module (getNames returns only own scope)
+        // Restore __scriptPath__
+        if (runtime_) {
+            runtime_->setSetting("__scriptPath__", savedPath);
+        }
+        
+        // Check module.exports first (allows module.exports = value pattern)
+        auto finalModule = moduleEnv->get("module");
+        if (finalModule && finalModule->type == ValueType::OBJECT) {
+            auto it = finalModule->objectValue.find("exports");
+            if (it != finalModule->objectValue.end() &&
+                it->second->type == ValueType::OBJECT &&
+                !it->second->objectValue.empty()) {
+                loadedModules_[pathStr] = it->second;
+                return it->second;
+            }
+        }
+        
+        // Check exports object
+        auto exportsObj = moduleEnv->get("exports");
+        if (exportsObj && exportsObj->type == ValueType::OBJECT && !exportsObj->objectValue.empty()) {
+            loadedModules_[pathStr] = exportsObj;
+            return exportsObj;
+        }
+        
+        // Fallback: collect all top-level definitions (excluding injected names)
         auto moduleObj = Value::makeObject();
         auto names = moduleEnv->getNames();
         
         for (const auto& n : names) {
+            if (n == "exports" || n == "module") continue;
             ValuePtr val = moduleEnv->get(n);
             if (val && val->type != ValueType::NONE) {
                 moduleObj->objectValue[n] = val;

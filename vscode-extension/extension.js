@@ -1185,6 +1185,296 @@ function activate(context) {
 
     context.subscriptions.push(codeActionProvider);
 
+    // =========================================================
+    // Custom Module Parsing & Object Property Inference
+    // =========================================================
+
+    const _moduleCache = new Map(); // filePath -> { mtime, data }
+
+    /**
+     * Parse a .vs module file for exports and doc comments.
+     * Understands: __meta__ objects, /// doc comments, exports.X, top-level func/var declarations.
+     * Returns: { desc: string, members: { name: { kind, detail, desc } } }
+     */
+    function parseModuleFile(filePath) {
+        const fs = require('fs');
+        const path = require('path');
+        try {
+            const stat = fs.statSync(filePath);
+            const cached = _moduleCache.get(filePath);
+            if (cached && cached.mtime >= stat.mtimeMs) return cached.data;
+
+            const content = fs.readFileSync(filePath, 'utf-8');
+            const lines = content.split('\n');
+            const result = { desc: '', members: {} };
+
+            // 1. Try to parse __meta__ variable
+            const metaMatch = content.match(/var\s+__meta__\s*=\s*\{([\s\S]*?)\n\}/);
+            if (metaMatch) {
+                try {
+                    const metaStr = '{' + metaMatch[1] + '\n}';
+                    // Simple approach: extract description and exports from __meta__
+                    const descMatch = metaStr.match(/description\s*:\s*"([^"]*)"/);
+                    if (descMatch) result.desc = descMatch[1];
+                    // Extract export entries
+                    const exportsMatch = metaStr.match(/exports\s*:\s*\{([\s\S]*?)\n\s*\}/);
+                    if (exportsMatch) {
+                        const exBlock = exportsMatch[1];
+                        const entryPattern = /(\w+)\s*:\s*\{([^}]*)\}/g;
+                        let em;
+                        while ((em = entryPattern.exec(exBlock)) !== null) {
+                            const eName = em[1];
+                            const eBody = em[2];
+                            const eType = (eBody.match(/type\s*:\s*"(\w+)"/) || [])[1] || 'variable';
+                            const eParams = (eBody.match(/params\s*:\s*"([^"]*)"/) || [])[1] || '';
+                            const eReturns = (eBody.match(/returns\s*:\s*"([^"]*)"/) || [])[1] || '';
+                            const eDesc = (eBody.match(/desc\s*:\s*"([^"]*)"/) || [])[1] || '';
+                            result.members[eName] = {
+                                kind: eType === 'function' ? 'function' : (eType === 'constant' ? 'constant' : 'variable'),
+                                detail: eType === 'function' ? (eParams ? `${eParams} → ${eReturns || 'any'}` : '(...)') : (eReturns || 'any'),
+                                desc: eDesc
+                            };
+                        }
+                    }
+                } catch (e) { /* meta parse failed, continue with doc comments */ }
+            }
+
+            // 2. Parse /// doc comments and declarations
+            let docBuffer = [];
+            const exportedNames = new Set();
+
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+
+                if (line.startsWith('///')) {
+                    docBuffer.push(line.substring(3).trim());
+                    continue;
+                }
+
+                // Track exports.X = Y
+                const exportMatch = line.match(/^exports\.(\w+)\s*=/);
+                if (exportMatch) {
+                    exportedNames.add(exportMatch[1]);
+                    if (!result.members[exportMatch[1]]) {
+                        const doc = docBuffer.filter(l => !l.startsWith('@')).join(' ');
+                        const paramLines = docBuffer.filter(l => l.startsWith('@param'));
+                        const returnLine = docBuffer.find(l => l.startsWith('@returns'));
+                        result.members[exportMatch[1]] = {
+                            kind: 'variable',
+                            detail: 'any',
+                            desc: doc || ''
+                        };
+                    }
+                    docBuffer = [];
+                    continue;
+                }
+
+                // func declarations
+                const funcMatch = line.match(/^(?:func|function)\s+(\w+)\s*\(([^)]*)\)/);
+                if (funcMatch) {
+                    const name = funcMatch[1];
+                    if (!name.startsWith('_') && !result.members[name]) {
+                        const doc = docBuffer.filter(l => !l.startsWith('@')).join(' ');
+                        const returnLine = docBuffer.find(l => l.startsWith('@returns'));
+                        const retType = returnLine ? returnLine.replace(/@returns\s*/, '').split('—')[0].trim() : 'any';
+                        const params = funcMatch[2].trim();
+                        result.members[name] = {
+                            kind: 'function',
+                            detail: `(${params}) → ${retType}`,
+                            desc: doc || ''
+                        };
+                    }
+                    docBuffer = [];
+                    continue;
+                }
+
+                // var/let/const declarations
+                const varMatch = line.match(/^(?:var|let|const)\s+(\w+)/);
+                if (varMatch) {
+                    const name = varMatch[1];
+                    if (!name.startsWith('_') && name !== '__meta__' && !result.members[name]) {
+                        const doc = docBuffer.filter(l => !l.startsWith('@')).join(' ');
+                        const isConst = name === name.toUpperCase();
+                        result.members[name] = {
+                            kind: isConst ? 'constant' : 'variable',
+                            detail: 'any',
+                            desc: doc || ''
+                        };
+                    }
+                    docBuffer = [];
+                    continue;
+                }
+
+                if (line !== '' && !line.startsWith('//')) {
+                    docBuffer = [];
+                }
+            }
+
+            // If exports.X entries found, keep only exported names (unless __meta__ already populated)
+            if (exportedNames.size > 0 && !metaMatch) {
+                const filtered = {};
+                for (const eName of exportedNames) {
+                    if (result.members[eName]) filtered[eName] = result.members[eName];
+                }
+                result.members = filtered;
+            }
+
+            _moduleCache.set(filePath, { mtime: stat.mtimeMs, data: result });
+            return result;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /**
+     * Resolve custom modules imported/required in a document.
+     * Returns: Map<aliasName, { desc, members }> 
+     */
+    function resolveCustomModules(document) {
+        const fs = require('fs');
+        const path = require('path');
+        const text = document.getText();
+        const docDir = path.dirname(document.uri.fsPath);
+        const result = new Map();
+
+        // Pattern 1: var X = require("path")
+        const requirePattern = /(?:var|let|const)\s+(\w+)\s*=\s*require\s*\(\s*"([^"]+)"\s*\)/g;
+        let rm;
+        while ((rm = requirePattern.exec(text)) !== null) {
+            const alias = rm[1];
+            const reqPath = rm[2];
+            if (MODULES[reqPath]) continue; // Skip builtin modules
+
+            const resolved = _resolveModulePath(docDir, reqPath);
+            if (resolved) {
+                const mod = parseModuleFile(resolved);
+                if (mod) result.set(alias, mod);
+            }
+        }
+
+        // Pattern 2: import moduleName (non-builtin)
+        const importPattern = /import\s+(?:module:)?(\w+)(?:\s+-as\s+(\w+))?/g;
+        let im;
+        while ((im = importPattern.exec(text)) !== null) {
+            const modName = im[1];
+            const alias = im[2] || modName;
+            if (MODULES[modName]) continue; // Skip known modules
+
+            const resolved = _resolveNativeModulePath(modName);
+            if (resolved) {
+                const mod = parseModuleFile(resolved);
+                if (mod) result.set(alias, mod);
+            }
+        }
+
+        return result;
+    }
+
+    /**
+     * Resolve a require() path to an absolute file path.
+     */
+    function _resolveModulePath(fromDir, reqPath) {
+        const fs = require('fs');
+        const path = require('path');
+
+        // Relative path
+        if (reqPath.startsWith('./') || reqPath.startsWith('../')) {
+            const candidates = [
+                path.join(fromDir, reqPath + '.vs'),
+                path.join(fromDir, reqPath + '.verss'),
+                path.join(fromDir, reqPath, 'main.vs'),
+                path.join(fromDir, reqPath, 'index.vs')
+            ];
+            for (const c of candidates) {
+                if (fs.existsSync(c)) return c;
+            }
+            return null;
+        }
+
+        // Bare name — check native modules
+        return _resolveNativeModulePath(reqPath);
+    }
+
+    /**
+     * Resolve a native module name to its file path.
+     * Searches workspace folders for vsnativemodules/ and src/vsnativemodules/
+     */
+    function _resolveNativeModulePath(name) {
+        const fs = require('fs');
+        const path = require('path');
+        const folders = vscode.workspace.workspaceFolders || [];
+
+        for (const folder of folders) {
+            const searchDirs = [
+                path.join(folder.uri.fsPath, 'src', 'vsnativemodules'),
+                path.join(folder.uri.fsPath, 'vsnativemodules'),
+                path.join(folder.uri.fsPath, 'build', 'vsnativemodules')
+            ];
+            for (const dir of searchDirs) {
+                const candidates = [
+                    path.join(dir, name + '.vs'),
+                    path.join(dir, name + '.verss'),
+                    path.join(dir, name, 'main.vs'),
+                    path.join(dir, name, 'index.vs'),
+                    path.join(dir, name, 'main.verss'),
+                    path.join(dir, name, 'index.verss')
+                ];
+                for (const c of candidates) {
+                    if (fs.existsSync(c)) return c;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Infer object properties from the document for a given variable name.
+     * Tracks: object literals, property assignments, json.parse results.
+     */
+    function getObjectProperties(document, varName) {
+        const text = document.getText();
+        const props = new Map(); // name -> desc
+
+        // 1. Object literal: var X = { key1: ..., key2: ... }
+        const litPattern = new RegExp(`(?:var|let|const)\\s+${varName}\\s*=\\s*\\{([^}]*)\\}`, 's');
+        const litMatch = text.match(litPattern);
+        if (litMatch) {
+            const body = litMatch[1];
+            const keyPattern = /(\w+)\s*:/g;
+            let km;
+            while ((km = keyPattern.exec(body)) !== null) {
+                props.set(km[1], 'object property');
+            }
+        }
+
+        // 2. Property assignments: X.key = ...
+        const assignPattern = new RegExp(`${varName}\\.(\\w+)\\s*=`, 'g');
+        let am;
+        while ((am = assignPattern.exec(text)) !== null) {
+            if (!props.has(am[1])) props.set(am[1], 'assigned property');
+        }
+
+        // 3. Property access patterns: X.key (used anywhere, suggests shape)
+        const accessPattern = new RegExp(`${varName}\\.(\\w+)`, 'g');
+        let acm;
+        while ((acm = accessPattern.exec(text)) !== null) {
+            if (!props.has(acm[1])) props.set(acm[1], 'used property');
+        }
+
+        // 4. Check if var comes from json.parse — look for doc comments about structure
+        const jsonParsePattern = new RegExp(`(?:var|let|const)\\s+${varName}\\s*=\\s*json\\.parse`);
+        if (jsonParsePattern.test(text)) {
+            // Scan for all uses of varName.X in file for inference
+            const usePattern = new RegExp(`(?<!\\.)\\b${varName}\\.(\\w+)`, 'g');
+            let um;
+            while ((um = usePattern.exec(text)) !== null) {
+                if (!props.has(um[1])) props.set(um[1], 'json property (inferred)');
+            }
+        }
+
+        return props;
+    }
+
     // 1. Module member completion (after dot)
     const dotProvider = vscode.languages.registerCompletionItemProvider('versscript', {
         provideCompletionItems(document, position) {
@@ -1202,22 +1492,57 @@ function activate(context) {
                 resolvedModule = aliasMatch[1];
             }
 
-            const mod = MODULES[resolvedModule];
-            if (!mod) return undefined;
-
             const items = [];
-            for (const [name, info] of Object.entries(mod.members)) {
-                const item = new vscode.CompletionItem(name, 
-                    info.kind === 'function' ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Constant
-                );
-                item.detail = info.detail;
-                item.documentation = new vscode.MarkdownString(info.desc);
-                if (info.kind === 'function') {
-                    item.insertText = new vscode.SnippetString(name + '($0)');
+
+            // A. Check hardcoded MODULES
+            const mod = MODULES[resolvedModule];
+            if (mod) {
+                for (const [name, info] of Object.entries(mod.members)) {
+                    const item = new vscode.CompletionItem(name, 
+                        info.kind === 'function' ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Constant
+                    );
+                    item.detail = info.detail;
+                    item.documentation = new vscode.MarkdownString(info.desc);
+                    if (info.kind === 'function') {
+                        item.insertText = new vscode.SnippetString(name + '($0)');
+                    }
+                    items.push(item);
                 }
-                items.push(item);
+                return items;
             }
-            return items;
+
+            // B. Check custom imported modules
+            const customModules = resolveCustomModules(document);
+            const customMod = customModules.get(moduleName);
+            if (customMod) {
+                for (const [name, info] of Object.entries(customMod.members)) {
+                    const item = new vscode.CompletionItem(name,
+                        info.kind === 'function' ? vscode.CompletionItemKind.Method :
+                        info.kind === 'constant' ? vscode.CompletionItemKind.Constant :
+                        vscode.CompletionItemKind.Property
+                    );
+                    item.detail = info.detail || '';
+                    item.documentation = new vscode.MarkdownString(info.desc || '');
+                    if (info.kind === 'function') {
+                        item.insertText = new vscode.SnippetString(name + '($0)');
+                    }
+                    items.push(item);
+                }
+                return items;
+            }
+
+            // C. Check object properties (object literals, json.parse results, etc.)
+            const objProps = getObjectProperties(document, moduleName);
+            if (objProps.size > 0) {
+                for (const [propName, propDesc] of objProps) {
+                    const item = new vscode.CompletionItem(propName, vscode.CompletionItemKind.Property);
+                    item.detail = propDesc;
+                    items.push(item);
+                }
+                return items;
+            }
+
+            return undefined;
         }
     }, '.');
 
@@ -1354,12 +1679,33 @@ function activate(context) {
                 const aliasMatch = text.match(new RegExp(`import\\s+(?:module:)?(\\w+)\\s+-as\\s+${modName}\\b`));
                 if (aliasMatch) resolvedMod = aliasMatch[1];
 
+                // A. Check hardcoded MODULES
                 const mod = MODULES[resolvedMod];
                 if (mod && mod.members[memberName]) {
                     const m = mod.members[memberName];
                     const md = new vscode.MarkdownString();
                     md.appendCodeblock(`${resolvedMod}.${memberName}${m.detail}`, 'versscript');
                     md.appendText('\n' + m.desc);
+                    return new vscode.Hover(md);
+                }
+
+                // B. Check custom modules
+                const customModules = resolveCustomModules(document);
+                const customMod = customModules.get(modName);
+                if (customMod && customMod.members[memberName]) {
+                    const cm = customMod.members[memberName];
+                    const md = new vscode.MarkdownString();
+                    md.appendCodeblock(`${modName}.${memberName}${cm.detail || ''}`, 'versscript');
+                    if (cm.desc) md.appendText('\n' + cm.desc);
+                    return new vscode.Hover(md);
+                }
+
+                // C. Check object properties
+                const objProps = getObjectProperties(document, modName);
+                if (objProps.has(memberName)) {
+                    const md = new vscode.MarkdownString();
+                    md.appendCodeblock(`${modName}.${memberName}`, 'versscript');
+                    md.appendText('\n' + objProps.get(memberName));
                     return new vscode.Hover(md);
                 }
             }
@@ -1369,6 +1715,15 @@ function activate(context) {
             if (mod) {
                 const md = new vscode.MarkdownString();
                 md.appendText(`**${word}** module\n\n${mod.desc}\n\nMembers: ${Object.keys(mod.members).join(', ')}`);
+                return new vscode.Hover(md);
+            }
+
+            // Check custom modules by name
+            const customModules = resolveCustomModules(document);
+            const customMod = customModules.get(word);
+            if (customMod) {
+                const md = new vscode.MarkdownString();
+                md.appendText(`**${word}** (custom module)\n\n${customMod.desc || ''}\n\nExports: ${Object.keys(customMod.members).join(', ')}`);
                 return new vscode.Hover(md);
             }
 
@@ -1412,17 +1767,34 @@ function activate(context) {
             const aliasMatch = text.match(new RegExp(`import\\s+(?:module:)?(\\w+)\\s+-as\\s+${match[1]}\\b`));
             if (aliasMatch) resolvedMod = aliasMatch[1];
 
+            // A. Check hardcoded MODULES
             const mod = MODULES[resolvedMod];
-            if (!mod || !mod.members[match[2]]) return null;
+            if (mod && mod.members[match[2]]) {
+                const m = mod.members[match[2]];
+                if (m.kind === 'function') {
+                    const sig = new vscode.SignatureInformation(`${resolvedMod}.${match[2]}${m.detail}`, m.desc);
+                    const help = new vscode.SignatureHelp();
+                    help.signatures = [sig];
+                    help.activeSignature = 0;
+                    return help;
+                }
+            }
 
-            const m = mod.members[match[2]];
-            if (m.kind !== 'function') return null;
+            // B. Check custom modules
+            const customModules = resolveCustomModules(document);
+            const customMod = customModules.get(match[1]);
+            if (customMod && customMod.members[match[2]]) {
+                const cm = customMod.members[match[2]];
+                if (cm.kind === 'function') {
+                    const sig = new vscode.SignatureInformation(`${match[1]}.${match[2]}${cm.detail || '(...)'}`, cm.desc || '');
+                    const help = new vscode.SignatureHelp();
+                    help.signatures = [sig];
+                    help.activeSignature = 0;
+                    return help;
+                }
+            }
 
-            const sig = new vscode.SignatureInformation(`${resolvedMod}.${match[2]}${m.detail}`, m.desc);
-            const help = new vscode.SignatureHelp();
-            help.signatures = [sig];
-            help.activeSignature = 0;
-            return help;
+            return null;
         }
     }, '(', ',');
 
