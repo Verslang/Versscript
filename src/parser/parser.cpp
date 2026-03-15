@@ -255,11 +255,16 @@ ASTNodePtr Parser::parseImportStatement() {
             node->alias = expect(TokenType::IDENTIFIER, "Expected alias").value;
         }
     } else if (check(TokenType::KW_FILE)) {
-        // import file:"path"
-        node->type = NodeType::IMPORT_FILE;
         advance(); // skip 'file'
-        expect(TokenType::COLON, "Expected ':' after 'file'");
-        node->filePath = expect(TokenType::STRING, "Expected file path").value;
+        if (check(TokenType::COLON)) {
+            // import file:"path"
+            node->type = NodeType::IMPORT_FILE;
+            advance(); // skip ':'
+            node->filePath = expect(TokenType::STRING, "Expected file path").value;
+        } else {
+            // import file (as module name)
+            node->moduleName = "file";
+        }
     } else {
         // import "path" or import name
         if (check(TokenType::STRING)) {
