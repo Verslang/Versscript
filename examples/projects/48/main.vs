@@ -2,8 +2,8 @@
 // Project 48: Crypto Wallet Simulator
 import crypto
 import json
-import file
-import string as str
+import module:file
+import module:string -as str
 import math
 import time
 
