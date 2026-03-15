@@ -2,7 +2,7 @@
     "name": "versscript",
     "displayName": "Versscript",
     "description": "Language support for Versscript (.vs, .verss) - syntax highlighting, autocomplete, IntelliSense, and debugging",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "publisher": "lonidev",
     "icon": "icon.png",
     "engines": {
@@ -187,6 +187,66 @@
                     "group": "navigation@1"
                 }
             ]
+        },
+        "configuration": {
+            "title": "Versscript",
+            "properties": {
+                "versscript.executablePath": {
+                    "type": "string",
+                    "default": "verss",
+                    "description": "Path to the verss executable for external syntax checking"
+                },
+                "versscript.lint.enabled": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable inline linting (real-time diagnostics without verss binary)"
+                },
+                "versscript.lint.externalCheck": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable external syntax checking via verss binary on save"
+                },
+                "versscript.lint.unusedImports": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Warn about imported modules that are never used"
+                },
+                "versscript.lint.unusedVariables": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Hint about declared variables that are never used"
+                },
+                "versscript.lint.unreachableCode": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Warn about code after return/break/continue/throw"
+                },
+                "versscript.lint.bracketMatching": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Report unclosed or mismatched brackets"
+                },
+                "versscript.lint.assignmentInCondition": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Warn about possible accidental assignment in if/while conditions"
+                },
+                "versscript.lint.duplicateDeclarations": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Warn about duplicate variable or function declarations"
+                },
+                "versscript.lint.settingsValidation": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Validate <settings:> block keys and values"
+                },
+                "versscript.lint.deepNestingThreshold": {
+                    "type": "number",
+                    "default": 5,
+                    "description": "Report functions nested deeper than this level (0 to disable)"
+                }
+            }
         },
         "configurationDefaults": {
             "editor.tokenColorCustomizations": {

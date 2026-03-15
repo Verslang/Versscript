@@ -526,75 +526,556 @@ const VCONF_BLOCKS = {
     }
 };
 
+// ==================== Linter Engine ====================
+
+// Determine the active comment style from settings blocks
+function getCommentMode(text) {
+    const m = text.match(/<settings:.*?commentMode\s*=\s*(\w+)/i);
+    if (m) {
+        const mode = m[1].toLowerCase();
+        if (['javascript', 'c', 'java'].includes(mode)) return 'js';
+        if (['python', 'hash'].includes(mode)) return 'hash';
+        if (['lua'].includes(mode)) return 'lua';
+    }
+    return 'vs'; // default versscript (§)
+}
+
+// Build a mask: for each character, true = inside string or comment (skip linting)
+function buildMask(text, commentMode) {
+    const mask = new Uint8Array(text.length); // 0 = code, 1 = string, 2 = comment
+    let i = 0;
+    while (i < text.length) {
+        const ch = text[i];
+        const next = text[i + 1];
+        // Block comments /* */
+        if (ch === '/' && next === '*') {
+            mask[i] = 2; mask[i + 1] = 2; i += 2;
+            while (i < text.length) {
+                if (text[i] === '*' && text[i + 1] === '/') { mask[i] = 2; mask[i + 1] = 2; i += 2; break; }
+                mask[i] = 2; i++;
+            }
+            continue;
+        }
+        // Line comments
+        if ((ch === '/' && next === '/') ||
+            (ch === '#' && commentMode === 'hash') ||
+            (ch === '-' && next === '-' && commentMode === 'lua') ||
+            (ch === '§')) {
+            while (i < text.length && text[i] !== '\n') { mask[i] = 2; i++; }
+            continue;
+        }
+        // Strings
+        if (ch === '"' || ch === "'" || ch === '`') {
+            const quote = ch;
+            mask[i] = 1; i++;
+            while (i < text.length) {
+                if (text[i] === '\\') { mask[i] = 1; i++; if (i < text.length) { mask[i] = 1; i++; } continue; }
+                if (text[i] === quote) { mask[i] = 1; i++; break; }
+                if (quote !== '`' && text[i] === '\n') break; // unterminated (non-template)
+                mask[i] = 1; i++;
+            }
+            continue;
+        }
+        i++;
+    }
+    return mask;
+}
+
+// Check if a position is inside a string or comment
+function isCode(mask, pos) { return pos < mask.length && mask[pos] === 0; }
+
+function lintDocument(document) {
+    const text = document.getText();
+    const lines = text.split('\n');
+    const commentMode = getCommentMode(text);
+    const mask = buildMask(text, commentMode);
+    const diagnostics = [];
+
+    // Read lint configuration
+    const config = vscode.workspace.getConfiguration('versscript.lint');
+    if (config.get('enabled') === false) return diagnostics;
+    const checkBrackets = config.get('bracketMatching', true);
+    const checkUnusedImports = config.get('unusedImports', true);
+    const checkUnusedVars = config.get('unusedVariables', true);
+    const checkUnreachable = config.get('unreachableCode', true);
+    const checkAssignCond = config.get('assignmentInCondition', true);
+    const checkDuplicates = config.get('duplicateDeclarations', true);
+    const checkSettings = config.get('settingsValidation', true);
+    const nestingThreshold = config.get('deepNestingThreshold', 5);
+
+    function addDiag(line, colStart, colEnd, msg, severity, code) {
+        const diag = new vscode.Diagnostic(
+            new vscode.Range(line, colStart, line, colEnd),
+            msg, severity
+        );
+        if (code) diag.code = code;
+        diag.source = 'versscript';
+        diagnostics.push(diag);
+    }
+
+    const E = vscode.DiagnosticSeverity.Error;
+    const W = vscode.DiagnosticSeverity.Warning;
+    const I = vscode.DiagnosticSeverity.Information;
+    const H = vscode.DiagnosticSeverity.Hint;
+
+    // ---- 1. Bracket/Brace/Paren Matching ----
+    if (!checkBrackets) { /* skip */ } else {
+    const bracketStack = []; // { char, line, col, offset }
+    const OPEN = { '(': ')', '[': ']', '{': '}' };
+    const CLOSE = { ')': '(', ']': '[', '}': '{' };
+    let offset = 0;
+    for (let ln = 0; ln < lines.length; ln++) {
+        for (let c = 0; c < lines[ln].length; c++) {
+            const pos = offset + c;
+            if (!isCode(mask, pos)) continue;
+            const ch = lines[ln][c];
+            if (OPEN[ch]) {
+                bracketStack.push({ char: ch, line: ln, col: c, offset: pos });
+            } else if (CLOSE[ch]) {
+                if (bracketStack.length === 0) {
+                    addDiag(ln, c, c + 1, `Unexpected '${ch}' — no matching '${CLOSE[ch]}'`, E, 'unmatched-bracket');
+                } else {
+                    const top = bracketStack[bracketStack.length - 1];
+                    if (top.char !== CLOSE[ch]) {
+                        addDiag(ln, c, c + 1, `Mismatched '${ch}' — expected '${OPEN[top.char]}' to close '${top.char}' from line ${top.line + 1}`, E, 'mismatched-bracket');
+                        bracketStack.pop();
+                    } else {
+                        bracketStack.pop();
+                    }
+                }
+            }
+        }
+        offset += lines[ln].length + 1; // +1 for \n
+    }
+    for (const b of bracketStack) {
+        addDiag(b.line, b.col, b.col + 1, `Unclosed '${b.char}' — missing '${OPEN[b.char]}'`, E, 'unclosed-bracket');
+    }
+    } // end bracket matching
+
+    // ---- 2. Unclosed Strings ----
+    offset = 0;
+    for (let ln = 0; ln < lines.length; ln++) {
+        const line = lines[ln];
+        for (let c = 0; c < line.length; c++) {
+            const pos = offset + c;
+            if (mask[pos] === 2) continue; // skip comments
+            const ch = line[c];
+            if ((ch === '"' || ch === "'") && mask[pos] === 1) {
+                // Find end of string on this line
+                let closed = false;
+                for (let j = c + 1; j < line.length; j++) {
+                    if (line[j] === '\\') { j++; continue; }
+                    if (line[j] === ch) { closed = true; c = j; break; }
+                }
+                if (!closed) {
+                    addDiag(ln, c, line.length, `Unterminated string — missing closing ${ch === '"' ? 'double' : 'single'} quote`, E, 'unclosed-string');
+                }
+            }
+        }
+        offset += line.length + 1;
+    }
+
+    // ---- 3. Track Declarations, Imports, and Usage ----
+    const declaredVars = new Map(); // name -> { line, col, used: bool, kind: 'var'|'let'|'const'|'func'|'param' }
+    const importedModules = new Map(); // name -> { line, col, used: bool, alias?: string }
+    const usedIdentifiers = new Set();
+    const funcNames = new Map(); // name -> [{ line, col }]
+
+    offset = 0;
+    for (let ln = 0; ln < lines.length; ln++) {
+        const line = lines[ln];
+        const trimmed = line.trim();
+
+        // Skip lines fully in comments/strings
+        let lineStart = offset;
+        let allMasked = true;
+        for (let c = 0; c < line.length; c++) {
+            if (isCode(mask, lineStart + c) && line[c].trim()) { allMasked = false; break; }
+        }
+        if (allMasked && trimmed.length > 0) { offset += line.length + 1; continue; }
+
+        // --- Imports ---
+        const importMatch = trimmed.match(/^import\s+(module:)?(\w+)(?:\s+-as\s+(\w+))?/);
+        if (importMatch && isCode(mask, lineStart + line.indexOf('import'))) {
+            const modName = importMatch[2];
+            const alias = importMatch[3] || modName;
+            const col = line.indexOf(modName, line.indexOf('import') + 6);
+            if (!importedModules.has(alias)) {
+                importedModules.set(alias, { line: ln, col, used: false, module: modName });
+            }
+        }
+
+        // --- Community imports ---
+        const communityMatch = trimmed.match(/^import\s+@(\w+):(\w+)(?:\s+-as\s+(\w+))?/);
+        if (communityMatch && isCode(mask, lineStart + line.indexOf('import'))) {
+            const alias = communityMatch[3] || communityMatch[2];
+            const col = line.indexOf('@');
+            if (!importedModules.has(alias)) {
+                importedModules.set(alias, { line: ln, col, used: false, module: communityMatch[2] });
+            }
+        }
+
+        // --- Variable declarations ---
+        const declRe = /\b(var|let|const)\s+(\w+)/g;
+        let dm;
+        while ((dm = declRe.exec(line)) !== null) {
+            if (!isCode(mask, lineStart + dm.index)) continue;
+            const kind = dm[1];
+            const name = dm[2];
+            const col = dm.index + dm[0].indexOf(name);
+            if (checkDuplicates && declaredVars.has(name)) {
+                const prev = declaredVars.get(name);
+                if (prev.kind !== 'param') {
+                    addDiag(ln, col, col + name.length, `'${name}' is already declared (line ${prev.line + 1})`, W, 'duplicate-declaration');
+                }
+            }
+            declaredVars.set(name, { line: ln, col, used: false, kind });
+        }
+
+        // --- Function declarations ---
+        const funcRe = /\b(?:func|function)\s+(\w+)/g;
+        let fm;
+        while ((fm = funcRe.exec(line)) !== null) {
+            if (!isCode(mask, lineStart + fm.index)) continue;
+            const name = fm[1];
+            const col = fm.index + fm[0].indexOf(name);
+            if (funcNames.has(name)) {
+                funcNames.get(name).push({ line: ln, col });
+            } else {
+                funcNames.set(name, [{ line: ln, col }]);
+            }
+            declaredVars.set(name, { line: ln, col, used: false, kind: 'func' });
+        }
+
+        // --- Require declarations ---
+        const reqMatch = line.match(/\b(var|let|const)\s+(\w+)\s*=\s*require\s*\(/);
+        if (reqMatch && isCode(mask, lineStart + line.indexOf(reqMatch[0]))) {
+            const rName = reqMatch[2];
+            const rCol = line.indexOf(rName);
+            importedModules.set(rName, { line: ln, col: rCol, used: false, module: rName });
+        }
+
+        // --- Collect used identifiers ---
+        const identRe = /\b([a-zA-Z_]\w*)\b/g;
+        let im;
+        while ((im = identRe.exec(line)) !== null) {
+            if (!isCode(mask, lineStart + im.index)) continue;
+            usedIdentifiers.add(im[1]);
+        }
+
+        offset += line.length + 1;
+    }
+
+    // ---- 4. Unused Imports ----
+    if (checkUnusedImports)
+    for (const [alias, info] of importedModules) {
+        // Check if the module name is used anywhere in code besides the import line
+        let found = false;
+        offset = 0;
+        for (let ln = 0; ln < lines.length; ln++) {
+            if (ln === info.line) { offset += lines[ln].length + 1; continue; }
+            const re = new RegExp(`\\b${alias}\\b`);
+            const m = lines[ln].match(re);
+            if (m) {
+                const pos = offset + lines[ln].indexOf(m[0]);
+                if (isCode(mask, pos)) { found = true; break; }
+            }
+            offset += lines[ln].length + 1;
+        }
+        if (!found) {
+            addDiag(info.line, info.col, info.col + alias.length, `'${alias}' is imported but never used`, W, 'unused-import');
+        }
+    }
+
+    // ---- 5. Unused Variables (only in small-medium files to avoid noise) ----
+    if (checkUnusedVars && lines.length < 2000) {
+        for (const [name, info] of declaredVars) {
+            if (info.kind === 'func') continue; // functions checked separately
+            if (name.startsWith('_')) continue; // underscore prefix = intentionally unused
+            // Count usages outside declaration line
+            let usageCount = 0;
+            offset = 0;
+            for (let ln = 0; ln < lines.length; ln++) {
+                if (ln === info.line) { offset += lines[ln].length + 1; continue; }
+                const re = new RegExp(`\\b${name}\\b`, 'g');
+                let m;
+                while ((m = re.exec(lines[ln])) !== null) {
+                    if (isCode(mask, offset + m.index)) { usageCount++; break; }
+                }
+                if (usageCount > 0) break;
+                offset += lines[ln].length + 1;
+            }
+            if (usageCount === 0) {
+                addDiag(info.line, info.col, info.col + name.length, `'${name}' is declared but never used`, H, 'unused-variable');
+            }
+        }
+    }
+
+    // ---- 6. Duplicate Function Declarations ----
+    if (checkDuplicates)
+    for (const [name, locs] of funcNames) {
+        if (locs.length > 1) {
+            for (let i = 1; i < locs.length; i++) {
+                addDiag(locs[i].line, locs[i].col, locs[i].col + name.length,
+                    `Function '${name}' is already defined (line ${locs[0].line + 1})`, W, 'duplicate-function');
+            }
+        }
+    }
+
+    // ---- 7. Line-by-line Checks ----
+    offset = 0;
+    let braceDepth = 0;
+    let afterReturn = false;
+    let returnLine = -1;
+    for (let ln = 0; ln < lines.length; ln++) {
+        const line = lines[ln];
+        const trimmed = line.trim();
+
+        // Track brace depth for unreachable check
+        for (let c = 0; c < line.length; c++) {
+            if (!isCode(mask, offset + c)) continue;
+            if (line[c] === '{') { braceDepth++; afterReturn = false; }
+            if (line[c] === '}') { braceDepth--; afterReturn = false; }
+        }
+
+        // Skip masked lines
+        let hasCode = false;
+        for (let c = 0; c < line.length; c++) {
+            if (isCode(mask, offset + c) && line[c].trim()) { hasCode = true; break; }
+        }
+        if (!hasCode) {
+            offset += line.length + 1;
+            continue;
+        }
+
+        // --- Unreachable code after return/break/continue/throw ---
+        if (checkUnreachable && afterReturn && trimmed && !trimmed.startsWith('}') && !trimmed.startsWith('//') &&
+            !trimmed.startsWith('#') && !trimmed.startsWith('§') && !trimmed.startsWith('/*') &&
+            !trimmed.startsWith('case ') && !trimmed.startsWith('default') &&
+            !trimmed.startsWith('catch') && !trimmed.startsWith('finally') &&
+            !trimmed.startsWith('else') && !trimmed.startsWith('elseif')) {
+            addDiag(ln, 0, line.length, 'Unreachable code after return/break/continue/throw', W, 'unreachable-code');
+        }
+
+        // Check for return/break/continue/throw at statement level
+        const retMatch = trimmed.match(/^(return|break|continue|throw)\b/);
+        if (retMatch) {
+            const rIdx = line.indexOf(retMatch[0]);
+            if (isCode(mask, offset + rIdx)) {
+                afterReturn = true;
+                returnLine = ln;
+            }
+        } else if (trimmed && !trimmed.startsWith('}')) {
+            afterReturn = false;
+        }
+
+        // --- a. === or !== usage ---
+        let eqIdx = line.indexOf('===');
+        if (eqIdx >= 0 && isCode(mask, offset + eqIdx)) {
+            addDiag(ln, eqIdx, eqIdx + 3, "Versscript uses '==' for equality, not '==='", I, 'strict-equality');
+        }
+        let neqIdx = line.indexOf('!==');
+        if (neqIdx >= 0 && isCode(mask, offset + neqIdx)) {
+            addDiag(ln, neqIdx, neqIdx + 3, "Versscript uses '!=' for inequality, not '!=='", I, 'strict-inequality');
+        }
+
+        // --- b. Assignment in condition ---
+        if (checkAssignCond) {
+        const condMatch = trimmed.match(/^(if|while|elseif)\s*\(/);
+        if (condMatch) {
+            const condStart = line.indexOf(condMatch[0]);
+            // Find the opening paren, scan for = but not == or != or <= or >= or =>
+            let parenDepth = 0;
+            let inCond = false;
+            for (let c = condStart; c < line.length; c++) {
+                if (!isCode(mask, offset + c)) continue;
+                if (line[c] === '(') { parenDepth++; inCond = true; }
+                else if (line[c] === ')') { parenDepth--; if (parenDepth === 0) break; }
+                else if (inCond && parenDepth === 1 && line[c] === '=') {
+                    const prev = c > 0 ? line[c - 1] : '';
+                    const next = c < line.length - 1 ? line[c + 1] : '';
+                    if (next !== '=' && prev !== '!' && prev !== '<' && prev !== '>' && prev !== '=' && next !== '>') {
+                        addDiag(ln, c, c + 1, `Possible accidental assignment in condition — use '==' for comparison`, W, 'assignment-in-condition');
+                    }
+                }
+            }
+        }
+        } // end assignment-in-condition check
+
+        // --- c. Empty catch block ---
+        if (trimmed.match(/^catch\s*\(?\w*\)?\s*\{\s*\}\s*$/)) {
+            const catchCol = line.indexOf('catch');
+            addDiag(ln, catchCol, catchCol + 5, 'Empty catch block — errors will be silently ignored', W, 'empty-catch');
+        }
+
+        // --- d. Settings validation ---
+        if (checkSettings) {
+        const settingsMatch = trimmed.match(/^<settings:\s*(.+?)>/);
+        if (settingsMatch) {
+            const pairs = settingsMatch[1].split(',').map(s => s.trim());
+            for (const pair of pairs) {
+                const kv = pair.match(/(\w+)\s*=\s*(\w+)/);
+                if (kv) {
+                    const key = kv[1];
+                    const val = kv[2];
+                    if (!SETTINGS_KEYS[key]) {
+                        const col = line.indexOf(key);
+                        addDiag(ln, col, col + key.length, `Unknown setting '${key}'`, W, 'unknown-setting');
+                    } else if (!SETTINGS_KEYS[key].values.includes(val)) {
+                        const col = line.indexOf(val, line.indexOf('='));
+                        addDiag(ln, col, col + val.length,
+                            `Invalid value '${val}' for setting '${key}' — expected: ${SETTINGS_KEYS[key].values.join(', ')}`, W, 'invalid-setting-value');
+                    }
+                }
+            }
+        }
+        } // end settings validation
+
+        // --- e. Suspicious patterns ---
+        // console.log (likely leftover from debugging)
+        if (trimmed.match(/\bconsole\.log\b/) && isCode(mask, offset + line.indexOf('console'))) {
+            const col = line.indexOf('console');
+            addDiag(ln, col, col + 11, "'console.log' is not a Versscript builtin — use 'println()' instead", I, 'wrong-print');
+        }
+
+        // var without initialization in a loop body (potential issue)
+        // (skip — too many false positives)
+
+        // --- f. import without module name ---
+        if (trimmed.match(/^import\s*$/) && isCode(mask, offset + line.indexOf('import'))) {
+            addDiag(ln, line.indexOf('import'), line.indexOf('import') + 6, "'import' statement is missing a module name", E, 'empty-import');
+        }
+
+        // --- g. Semicolons after block-start keywords ---
+        const blockSemiMatch = trimmed.match(/^(if|else|elseif|while|for|foreach|func|function|class|try|catch|finally|switch)\s*.*;\s*$/);
+        if (blockSemiMatch && !trimmed.includes('{')) {
+            const kw = blockSemiMatch[1];
+            if (!['return', 'break', 'continue', 'throw'].includes(kw)) {
+                // Check if it's a one-liner (has both statement and semicolon, no brace)
+                // Only warn if it looks like a block keyword followed by condition and semicolon
+                if (trimmed.match(/^(if|while|for|foreach)\s*\(.*\)\s*;\s*$/)) {
+                    const col = line.lastIndexOf(';');
+                    addDiag(ln, col, col + 1, `Suspicious semicolon after '${kw}' — this creates an empty body`, W, 'empty-body-semi');
+                }
+            }
+        }
+
+        // --- h. Deeply nested code (> threshold levels) ---
+        if (nestingThreshold > 0 && braceDepth > nestingThreshold && trimmed && !trimmed.startsWith('}') && !trimmed.startsWith('//')) {
+            // Only report once per nesting group
+            if (trimmed.match(/^(if|while|for|foreach|func|function)\b/)) {
+                addDiag(ln, 0, line.length, `Deeply nested code (${braceDepth} levels) — consider refactoring`, H, 'deep-nesting');
+            }
+        }
+
+        // --- i. require() with missing path ---
+        const reqBad = trimmed.match(/\brequire\s*\(\s*\)/);
+        if (reqBad && isCode(mask, offset + line.indexOf('require'))) {
+            const col = line.indexOf('require');
+            addDiag(ln, col, col + 9, "'require()' is missing a module path", E, 'empty-require');
+        }
+
+        // --- j. Unused expression (standalone literal or identifier) ---
+        if (trimmed.match(/^\d+\.?\d*\s*$/) && isCode(mask, offset + line.search(/\S/))) {
+            addDiag(ln, 0, line.length, 'Standalone number expression has no effect', W, 'no-effect');
+        }
+        if (trimmed.match(/^"[^"]*"\s*$/) && isCode(mask, offset + line.search(/\S/))) {
+            addDiag(ln, 0, line.length, 'Standalone string expression has no effect', W, 'no-effect');
+        }
+
+        offset += line.length + 1;
+    }
+
+    return diagnostics;
+}
+
 function activate(context) {
     // ==================== Diagnostics ====================
     const diagnosticCollection = vscode.languages.createDiagnosticCollection('versscript');
     context.subscriptions.push(diagnosticCollection);
 
-    function runDiagnostics(document) {
+    // External check via verss binary (deep syntax/semantic check)
+    function runExternalCheck(document) {
         if (document.languageId !== 'versscript') return;
-
+        const config = vscode.workspace.getConfiguration('versscript.lint');
+        if (config.get('externalCheck') === false) return;
         const filePath = document.fileName;
         const { execFile } = require('child_process');
         const verssPath = vscode.workspace.getConfiguration('versscript').get('executablePath', 'verss');
 
         execFile(verssPath, ['check', filePath], { timeout: 10000 }, (error, stdout, stderr) => {
-            const diagnostics = [];
+            if (error && error.code === 'ENOENT') return; // verss not found — skip
+
+            // Merge with inline lint results
+            const inlineDiags = lintDocument(document);
 
             if (error) {
-                if (error.code === 'ENOENT') {
-                    // verss not found — skip silently
-                    return;
-                }
-                // Parse error output: "SyntaxError: <message> at <file>:<line>:<col>"
                 const output = stderr || stdout || '';
-                // Strip ANSI codes
                 const clean = output.replace(/\x1b\[[0-9;]*m/g, '');
-                const match = clean.match(/(?:SyntaxError|Error):\s*(.+)\s+at\s+.+:(\d+):(\d+)/);
-                if (match) {
-                    const message = match[1];
-                    const line = Math.max(0, parseInt(match[2]) - 1);
-                    const col = Math.max(0, parseInt(match[3]) - 1);
-                    const range = new vscode.Range(line, col, line, col + 1);
-                    diagnostics.push(new vscode.Diagnostic(range, message, vscode.DiagnosticSeverity.Error));
-                } else {
-                    // Fallback: show generic error on line 0
+                // Parse multiple errors from output
+                const errorLines = clean.split('\n');
+                for (const eLine of errorLines) {
+                    const match = eLine.match(/(?:SyntaxError|TypeError|ReferenceError|Error):\s*(.+?)\s+at\s+.+:(\d+):(\d+)/);
+                    if (match) {
+                        const message = match[1];
+                        const line = Math.max(0, parseInt(match[2]) - 1);
+                        const col = Math.max(0, parseInt(match[3]) - 1);
+                        const range = new vscode.Range(line, col, line, col + 1);
+                        const diag = new vscode.Diagnostic(range, message, vscode.DiagnosticSeverity.Error);
+                        diag.source = 'verss';
+                        inlineDiags.push(diag);
+                    }
+                }
+                if (inlineDiags.filter(d => d.source === 'verss').length === 0 && error.code !== 0) {
                     const cleanMsg = clean.trim().split('\n')[0] || 'Syntax error';
-                    const range = new vscode.Range(0, 0, 0, 1);
-                    diagnostics.push(new vscode.Diagnostic(range, cleanMsg, vscode.DiagnosticSeverity.Error));
+                    if (cleanMsg && cleanMsg !== 'Syntax error') {
+                        const diag = new vscode.Diagnostic(new vscode.Range(0, 0, 0, 1), cleanMsg, vscode.DiagnosticSeverity.Error);
+                        diag.source = 'verss';
+                        inlineDiags.push(diag);
+                    }
                 }
             }
 
-            diagnosticCollection.set(document.uri, diagnostics);
+            diagnosticCollection.set(document.uri, inlineDiags);
         });
+    }
+
+    // Inline lint (runs instantly, no binary needed)
+    function runInlineLint(document) {
+        if (document.languageId !== 'versscript') return;
+        const diags = lintDocument(document);
+        diagnosticCollection.set(document.uri, diags);
     }
 
     // Run on open
     if (vscode.window.activeTextEditor) {
-        runDiagnostics(vscode.window.activeTextEditor.document);
+        runInlineLint(vscode.window.activeTextEditor.document);
+        runExternalCheck(vscode.window.activeTextEditor.document);
     }
 
-    // Run on save
+    // Run on save — full check (inline + external)
     context.subscriptions.push(
-        vscode.workspace.onDidSaveTextDocument(doc => runDiagnostics(doc))
+        vscode.workspace.onDidSaveTextDocument(doc => {
+            runInlineLint(doc);
+            runExternalCheck(doc);
+        })
     );
 
     // Run on open/switch
     context.subscriptions.push(
-        vscode.workspace.onDidOpenTextDocument(doc => runDiagnostics(doc))
+        vscode.workspace.onDidOpenTextDocument(doc => {
+            runInlineLint(doc);
+            runExternalCheck(doc);
+        })
     );
 
-    // Run on edit (debounced) — only re-checks after auto-save completes
-    let diagnosticTimer = null;
+    // Run inline lint on edit (debounced 300ms for real-time feedback)
+    let lintTimer = null;
     context.subscriptions.push(
         vscode.workspace.onDidChangeTextDocument(e => {
             if (e.document.languageId !== 'versscript') return;
-            if (diagnosticTimer) clearTimeout(diagnosticTimer);
-            diagnosticTimer = setTimeout(() => {
-                if (!e.document.isDirty) {
-                    runDiagnostics(e.document);
-                }
-            }, 1000);
+            if (lintTimer) clearTimeout(lintTimer);
+            lintTimer = setTimeout(() => runInlineLint(e.document), 300);
         })
     );
 
@@ -602,6 +1083,107 @@ function activate(context) {
     context.subscriptions.push(
         vscode.workspace.onDidCloseTextDocument(doc => diagnosticCollection.delete(doc.uri))
     );
+
+    // ==================== Code Actions (Quick Fixes) ====================
+    const codeActionProvider = vscode.languages.registerCodeActionsProvider('versscript', {
+        provideCodeActions(document, range, context) {
+            const actions = [];
+            for (const diag of context.diagnostics) {
+                if (diag.source !== 'versscript') continue;
+
+                // Fix === to ==
+                if (diag.code === 'strict-equality') {
+                    const fix = new vscode.CodeAction("Replace '===' with '=='", vscode.CodeActionKind.QuickFix);
+                    fix.edit = new vscode.WorkspaceEdit();
+                    fix.edit.replace(document.uri, diag.range, '==');
+                    fix.diagnostics = [diag];
+                    fix.isPreferred = true;
+                    actions.push(fix);
+                }
+
+                // Fix !== to !=
+                if (diag.code === 'strict-inequality') {
+                    const fix = new vscode.CodeAction("Replace '!==' with '!='", vscode.CodeActionKind.QuickFix);
+                    fix.edit = new vscode.WorkspaceEdit();
+                    fix.edit.replace(document.uri, diag.range, '!=');
+                    fix.diagnostics = [diag];
+                    fix.isPreferred = true;
+                    actions.push(fix);
+                }
+
+                // Remove unused import
+                if (diag.code === 'unused-import') {
+                    const fix = new vscode.CodeAction('Remove unused import', vscode.CodeActionKind.QuickFix);
+                    fix.edit = new vscode.WorkspaceEdit();
+                    const line = diag.range.start.line;
+                    const fullLine = new vscode.Range(line, 0, line + 1, 0);
+                    fix.edit.delete(document.uri, fullLine);
+                    fix.diagnostics = [diag];
+                    actions.push(fix);
+                }
+
+                // Prefix unused variable with _
+                if (diag.code === 'unused-variable') {
+                    const varName = document.getText(diag.range);
+                    const fix = new vscode.CodeAction(`Prefix with _ to mark as intentionally unused`, vscode.CodeActionKind.QuickFix);
+                    fix.edit = new vscode.WorkspaceEdit();
+                    fix.edit.replace(document.uri, diag.range, '_' + varName);
+                    fix.diagnostics = [diag];
+                    actions.push(fix);
+                }
+
+                // Remove unreachable code
+                if (diag.code === 'unreachable-code') {
+                    const fix = new vscode.CodeAction('Remove unreachable code', vscode.CodeActionKind.QuickFix);
+                    fix.edit = new vscode.WorkspaceEdit();
+                    const line = diag.range.start.line;
+                    const fullLine = new vscode.Range(line, 0, line + 1, 0);
+                    fix.edit.delete(document.uri, fullLine);
+                    fix.diagnostics = [diag];
+                    actions.push(fix);
+                }
+
+                // Fix console.log to println
+                if (diag.code === 'wrong-print') {
+                    const line = document.lineAt(diag.range.start.line).text;
+                    const clMatch = line.match(/console\.log\s*\((.+)\)/);
+                    if (clMatch) {
+                        const fix = new vscode.CodeAction("Replace with 'println()'", vscode.CodeActionKind.QuickFix);
+                        fix.edit = new vscode.WorkspaceEdit();
+                        const startCol = line.indexOf('console.log');
+                        const endCol = line.indexOf(')', startCol) + 1;
+                        fix.edit.replace(document.uri, new vscode.Range(diag.range.start.line, startCol, diag.range.start.line, endCol),
+                            'println(' + clMatch[1] + ')');
+                        fix.diagnostics = [diag];
+                        fix.isPreferred = true;
+                        actions.push(fix);
+                    }
+                }
+
+                // Fix assignment in condition
+                if (diag.code === 'assignment-in-condition') {
+                    const fix = new vscode.CodeAction("Change '=' to '==' for comparison", vscode.CodeActionKind.QuickFix);
+                    fix.edit = new vscode.WorkspaceEdit();
+                    fix.edit.replace(document.uri, diag.range, '==');
+                    fix.diagnostics = [diag];
+                    fix.isPreferred = true;
+                    actions.push(fix);
+                }
+
+                // Remove empty semicolon body
+                if (diag.code === 'empty-body-semi') {
+                    const fix = new vscode.CodeAction('Remove semicolon', vscode.CodeActionKind.QuickFix);
+                    fix.edit = new vscode.WorkspaceEdit();
+                    fix.edit.replace(document.uri, diag.range, '');
+                    fix.diagnostics = [diag];
+                    actions.push(fix);
+                }
+            }
+            return actions;
+        }
+    }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] });
+
+    context.subscriptions.push(codeActionProvider);
 
     // 1. Module member completion (after dot)
     const dotProvider = vscode.languages.registerCompletionItemProvider('versscript', {
