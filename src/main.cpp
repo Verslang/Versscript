@@ -467,9 +467,11 @@ int initProject(bool isModule = false) {
     
     std::cout << Color::BCyan << BANNER << Color::Reset << std::endl;
     if (isModule) {
-        std::cout << Color::BWhite << "Versscript Module Project Initializer" << Color::Reset << std::endl;
+        std::cout << Color::BWhite << "Versscript Module Initializer" << Color::Reset << std::endl;
+        std::cout << Color::Dim << "Creates a reusable native module with exports" << Color::Reset << std::endl;
     } else {
         std::cout << Color::BWhite << "Versscript Project Initializer" << Color::Reset << std::endl;
+        std::cout << Color::Dim << "Creates a runnable application project" << Color::Reset << std::endl;
     }
     std::cout << "Press Enter to accept defaults shown in " << Color::Dim << "[brackets]" << Color::Reset << std::endl;
     std::cout << std::endl;
@@ -485,9 +487,15 @@ int initProject(bool isModule = false) {
     std::cout << Color::BWhite << "Description" << Color::Reset << ": ";
     std::getline(std::cin, description);
     
-    std::cout << Color::BWhite << "Entry point" << Color::Reset << " [" << Color::Dim << "main.vs" << Color::Reset << "]: ";
-    std::getline(std::cin, main);
-    if (main.empty()) main = "main.vs";
+    if (isModule) {
+        // Modules always use main.vs as the entry point (root file)
+        main = "main.vs";
+        std::cout << Color::Dim << "Root file: main.vs (fixed for modules)" << Color::Reset << std::endl;
+    } else {
+        std::cout << Color::BWhite << "Entry point" << Color::Reset << " [" << Color::Dim << "main.vs" << Color::Reset << "]: ";
+        std::getline(std::cin, main);
+        if (main.empty()) main = "main.vs";
+    }
     
     std::cout << Color::BWhite << "Author" << Color::Reset << ": ";
     std::getline(std::cin, author);
@@ -502,32 +510,41 @@ int initProject(bool isModule = false) {
     config << "  \"name\": \"" << name << "\",\n";
     config << "  \"version\": \"" << version << "\",\n";
     config << "  \"description\": \"" << description << "\",\n";
-    config << "  \"main\": \"" << main << "\",\n";
-    config << "  \"author\": \"" << author << "\",\n";
-    config << "  \"license\": \"" << license << "\",\n";
     if (isModule) {
         config << "  \"type\": \"module\",\n";
+        config << "  \"root\": \"" << main << "\",\n";
+    } else {
+        config << "  \"main\": \"" << main << "\",\n";
     }
+    config << "  \"author\": \"" << author << "\",\n";
+    config << "  \"license\": \"" << license << "\",\n";
     config << "  \"commentMode\": \"javascript\",\n";
     config << "  \"dependencies\": {},\n";
     config << "  \"scripts\": {\n";
-    config << "    \"start\": \"verss run " << main << "\",\n";
-    config << "    \"build\": \"verss compile " << main << " --independent\",\n";
-    config << "    \"check\": \"verss check " << main << "\",\n";
-    config << "    \"obfuscate\": \"verss obfuscate " << main << " -o " << fs::path(main).stem().string() << ".obf" << fs::path(main).extension().string() << "\"\n";
+    if (isModule) {
+        config << "    \"check\": \"verss check " << main << "\",\n";
+        config << "    \"obfuscate\": \"verss obfuscate " << main << " -o " << fs::path(main).stem().string() << ".obf" << fs::path(main).extension().string() << "\"\n";
+    } else {
+        config << "    \"start\": \"verss run " << main << "\",\n";
+        config << "    \"build\": \"verss compile " << main << " --independent\",\n";
+        config << "    \"check\": \"verss check " << main << "\",\n";
+        config << "    \"obfuscate\": \"verss obfuscate " << main << " -o " << fs::path(main).stem().string() << ".obf" << fs::path(main).extension().string() << "\"\n";
+    }
     config << "  }\n";
     config << "}\n";
     config.close();
     
-    // Write .env file
-    std::ofstream envFile(".env");
-    envFile << "# Environment variables for " << name << "\n";
-    envFile << "# Access in scripts with env.get(\"KEY\")\n";
-    envFile << "\n";
-    envFile << "APP_NAME=" << name << "\n";
-    envFile << "APP_ENV=development\n";
-    envFile << "DEBUG=false\n";
-    envFile.close();
+    // Only create .env for projects, NOT for modules
+    if (!isModule) {
+        std::ofstream envFile(".env");
+        envFile << "# Environment variables for " << name << "\n";
+        envFile << "# Access in scripts with env.get(\"KEY\")\n";
+        envFile << "\n";
+        envFile << "APP_NAME=" << name << "\n";
+        envFile << "APP_ENV=development\n";
+        envFile << "DEBUG=false\n";
+        envFile.close();
+    }
     
     // Write main entry point if it doesn't exist
     if (!fs::exists(main)) {
@@ -542,16 +559,16 @@ int initProject(bool isModule = false) {
             mainFile << "/// @description " << (description.empty() ? "A Versscript native module" : description) << "\n";
             mainFile << "/// @version " << version << "\n";
             mainFile << "\n";
-            mainFile << "// Import sub-modules and re-export everything\n";
-            mainFile << "// var myFeature = require(\"./myFeature\")\n";
-            mainFile << "\n";
-            mainFile << "// Metadata for VS Code autocomplete (optional)\n";
+            mainFile << "// Metadata for VS Code autocomplete\n";
             mainFile << "var __meta__ = {\n";
             mainFile << "    module: \"" << (description.empty() ? name : description) << "\",\n";
             mainFile << "    exports: {\n";
             mainFile << "        // FunctionName: { type: \"function\", params: \"(arg1, arg2)\", returns: \"type\", desc: \"Description\" }\n";
             mainFile << "    }\n";
             mainFile << "}\n";
+            mainFile << "\n";
+            mainFile << "// Import sub-modules and re-export everything\n";
+            mainFile << "// var myFeature = require(\"./myFeature\")\n";
             mainFile << "\n";
             mainFile << "/// Example exported function\n";
             mainFile << "/// @param name string - Name to greet\n";
@@ -581,15 +598,17 @@ int initProject(bool isModule = false) {
     
     std::cout << std::endl << Color::BGreen << "\xe2\x9c\x93" << Color::Reset;
     if (isModule) {
-        std::cout << " Module project initialized successfully!" << std::endl;
+        std::cout << " Module initialized successfully!" << std::endl;
     } else {
         std::cout << " Project initialized successfully!" << std::endl;
     }
     std::cout << std::endl << Color::BWhite << "Created:" << Color::Reset << std::endl;
-    std::cout << "  " << Color::Cyan << "verscript_config.json" << Color::Reset << "   Project configuration" << std::endl;
-    std::cout << "  " << Color::Cyan << ".env" << Color::Reset << "                    Environment variables" << std::endl;
+    std::cout << "  " << Color::Cyan << "verscript_config.json" << Color::Reset << "   Configuration" << std::endl;
+    if (!isModule) {
+        std::cout << "  " << Color::Cyan << ".env" << Color::Reset << "                    Environment variables" << std::endl;
+    }
     if (!fs::exists(main) || main == "main.vs") {
-        std::cout << "  " << Color::Cyan << main << Color::Reset << "                 Entry point" << std::endl;
+        std::cout << "  " << Color::Cyan << main << Color::Reset << "                 " << (isModule ? "Root file" : "Entry point") << std::endl;
     }
     if (!isModule) {
         std::cout << "  " << Color::Cyan << "vs_modules/" << Color::Reset << "             Community modules directory" << std::endl;
@@ -597,7 +616,8 @@ int initProject(bool isModule = false) {
     if (isModule) {
         std::cout << std::endl << Color::BWhite << "Module structure:" << Color::Reset << std::endl;
         std::cout << "  " << Color::Yellow << name << "/" << Color::Reset << std::endl;
-        std::cout << "    " << Color::Cyan << "main.vs" << Color::Reset << "              Entry point (re-exports everything)" << std::endl;
+        std::cout << "    " << Color::Cyan << "verscript_config.json" << Color::Reset << "  Module configuration (type: module)" << std::endl;
+        std::cout << "    " << Color::Cyan << "main.vs" << Color::Reset << "              Root file (re-exports everything)" << std::endl;
         std::cout << "    " << Color::Cyan << "feature.vs" << Color::Reset << "           Sub-module (one per feature)" << std::endl;
         std::cout << std::endl << "Use " << Color::BCyan << "require(\"./feature\")" << Color::Reset << " in main.vs to load sub-modules" << std::endl;
         std::cout << "Use " << Color::BCyan << "exports.X = Y" << Color::Reset << " to export from each file" << std::endl;

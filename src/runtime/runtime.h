@@ -82,6 +82,7 @@ private:
     std::unordered_map<std::string, ASTNodePtr> runtimeFunctions_;
     std::unordered_set<std::string> deletedFunctions_;
     std::unordered_map<std::string, ValuePtr> fileVars_; // :var file-persistent variables
+    std::unordered_map<std::string, std::string> importedNames_; // name -> source module (for duplicate detection)
     
     // Settings hierarchy (for reload)
     std::string userConfigPath_;

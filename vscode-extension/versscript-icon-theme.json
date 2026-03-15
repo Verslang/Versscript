@@ -8,6 +8,9 @@
         },
         "versscript-bin": {
             "iconPath": "./icons/versscript-bin.svg"
+        },
+        "versscript-config": {
+            "iconPath": "./icons/versscript-config.svg"
         }
     },
     "fileExtensions": {
@@ -16,7 +19,9 @@
         "vsbin": "versscript-bin",
         "verssbin": "versscript-bin"
     },
-    "fileNames": {},
+    "fileNames": {
+        "verscript_config.json": "versscript-config"
+    },
     "languageIds": {
         "versscript": "versscript",
         "versscript-obfuscated": "versscript-obf",

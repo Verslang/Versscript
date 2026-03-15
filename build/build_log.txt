@@ -1,6 +1,62 @@
-Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35222 for x64
+﻿cl : Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35224 for x64
+In Zeile:1 Zeichen:201
++ ... ersscript"; cl /std:c++20 /EHsc /O2 /I "src" /D_USE_MATH_DEFINES /DNO ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Microsoft (R) C...4.35224 for x64:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
 Copyright (C) Microsoft Corporation.  All rights reserved.
 
+main.cpp
+src/main.cpp(15): warning C4005: 'NOMINMAX': macro redefinition
+src/main.cpp(15): note: 'NOMINMAX' previously declared on the command line
 lexer.cpp
 parser.cpp
+runtime.cpp
+environment.cpp
 value.cpp
+builtins.cpp
+src/builtins/builtins.cpp(1): warning C4005: '_USE_MATH_DEFINES': macro redefinition
+src/builtins/builtins.cpp(1): note: '_USE_MATH_DEFINES' previously declared on the command line
+module_loader.cpp
+extended_modules.cpp
+src/modules/extended_modules.cpp(1): warning C4005: '_USE_MATH_DEFINES': macro redefinition
+src/modules/extended_modules.cpp(1): note: '_USE_MATH_DEFINES' previously declared on the command line
+src/modules/extended_modules.cpp(1370): warning C4834: discarding return value of function with [[nodiscard]] attribute
+src/modules/extended_modules.cpp(1594): warning C4834: discarding return value of function with [[nodiscard]] attribute
+memory_manager.cpp
+permissions.cpp
+sandbox.cpp
+instance_manager.cpp
+compiler.cpp
+src/compiler/compiler.cpp(11): warning C4005: 'NOMINMAX': macro redefinition
+src/compiler/compiler.cpp(11): note: 'NOMINMAX' previously declared on the command line
+debugger.cpp
+src/debugger/debugger.cpp(14): warning C4005: 'NOMINMAX': macro redefinition
+src/debugger/debugger.cpp(14): note: 'NOMINMAX' previously declared on the command line
+Generating Code...
+Microsoft (R) Incremental Linker Version 14.44.35224.0
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+/out:build/verss.exe 
+build/main.obj 
+build/lexer.obj 
+build/parser.obj 
+build/runtime.obj 
+build/environment.obj 
+build/value.obj 
+build/builtins.obj 
+build/module_loader.obj 
+build/extended_modules.obj 
+build/memory_manager.obj 
+build/permissions.obj 
+build/sandbox.obj 
+build/instance_manager.obj 
+build/compiler.obj 
+build/debugger.obj 
+ws2_32.lib 
+bcrypt.lib 
+psapi.lib 
+user32.lib 
+gdi32.lib 
+shell32.lib 

@@ -2115,8 +2115,407 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
 
 // 53-70: More modules with aliases grouped
 {
-    // 53. compress
+    // 53. compress — VersCompress: custom lossless compression (LZ77 + Huffman + RLE hybrid)
     auto compress = makeModule();
+
+    // ---- Internal compression engine (static lambdas) ----
+    // Huffman tree node
+    struct HuffNode {
+        uint8_t byte;
+        uint32_t freq;
+        HuffNode *left, *right;
+        HuffNode(uint8_t b, uint32_t f) : byte(b), freq(f), left(nullptr), right(nullptr) {}
+        HuffNode(HuffNode* l, HuffNode* r) : byte(0), freq(l->freq + r->freq), left(l), right(r) {}
+    };
+
+    // Encode bits as bytes
+    struct BitWriter {
+        std::vector<uint8_t> data;
+        uint8_t current = 0;
+        int bitPos = 0;
+        void writeBit(bool b) {
+            if (b) current |= (1 << (7 - bitPos));
+            bitPos++;
+            if (bitPos == 8) { data.push_back(current); current = 0; bitPos = 0; }
+        }
+        void writeBits(uint32_t val, int count) {
+            for (int i = count - 1; i >= 0; i--) writeBit((val >> i) & 1);
+        }
+        void flush() { if (bitPos > 0) data.push_back(current); }
+    };
+
+    struct BitReader {
+        const uint8_t* data;
+        size_t size;
+        size_t bytePos = 0;
+        int bitPos = 0;
+        BitReader(const uint8_t* d, size_t s) : data(d), size(s) {}
+        bool readBit() {
+            if (bytePos >= size) return false;
+            bool b = (data[bytePos] >> (7 - bitPos)) & 1;
+            bitPos++;
+            if (bitPos == 8) { bitPos = 0; bytePos++; }
+            return b;
+        }
+        uint32_t readBits(int count) {
+            uint32_t val = 0;
+            for (int i = 0; i < count; i++) val = (val << 1) | (readBit() ? 1 : 0);
+            return val;
+        }
+        bool atEnd() const { return bytePos >= size; }
+    };
+
+    // VersCompress format:
+    // [4 bytes magic: "VCMP"] [1 byte version] [1 byte method]
+    // [4 bytes original size] [4 bytes compressed size] [4 bytes checksum]
+    // [compressed data...]
+
+    // compress.deflate(data) — compress string using VersCompress
+    defFn(compress, "deflate", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("compress.deflate(data) requires a string");
+        std::string input = args[0]->toString();
+        if (input.empty()) return Value::makeString("");
+
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(input.data());
+        size_t srcLen = input.size();
+
+        // Phase 1: LZ77 encoding with 32KB sliding window
+        struct LZ77Token { bool isLiteral; uint8_t literal; uint16_t offset; uint16_t length; };
+        std::vector<LZ77Token> tokens;
+        const size_t WINDOW = 32768;
+        const size_t MAX_MATCH = 258;
+        const size_t MIN_MATCH = 3;
+
+        // Hash table for fast match finding (3-byte hash)
+        std::unordered_map<uint32_t, std::vector<size_t>> hashTable;
+        auto hash3 = [](const uint8_t* p) -> uint32_t {
+            return (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+        };
+
+        size_t pos = 0;
+        while (pos < srcLen) {
+            size_t bestLen = 0, bestOff = 0;
+
+            if (pos + MIN_MATCH <= srcLen) {
+                uint32_t h = hash3(src + pos);
+                auto it = hashTable.find(h);
+                if (it != hashTable.end()) {
+                    for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+                        size_t mpos = *rit;
+                        if (pos - mpos > WINDOW) break;
+                        size_t len = 0;
+                        while (len < MAX_MATCH && pos + len < srcLen && src[mpos + len] == src[pos + len]) len++;
+                        if (len > bestLen) { bestLen = len; bestOff = pos - mpos; }
+                        if (bestLen >= MAX_MATCH) break;
+                    }
+                }
+                hashTable[h].push_back(pos);
+                // Limit hash chain length
+                if (hashTable[h].size() > 64) {
+                    hashTable[h].erase(hashTable[h].begin(), hashTable[h].begin() + 32);
+                }
+            }
+
+            if (bestLen >= MIN_MATCH) {
+                tokens.push_back({false, 0, (uint16_t)bestOff, (uint16_t)bestLen});
+                // Update hash table for skipped positions
+                for (size_t i = 1; i < bestLen && pos + i + MIN_MATCH <= srcLen; i++) {
+                    uint32_t h = hash3(src + pos + i);
+                    hashTable[h].push_back(pos + i);
+                    if (hashTable[h].size() > 64) {
+                        hashTable[h].erase(hashTable[h].begin(), hashTable[h].begin() + 32);
+                    }
+                }
+                pos += bestLen;
+            } else {
+                tokens.push_back({true, src[pos], 0, 0});
+                pos++;
+            }
+        }
+
+        // Phase 2: RLE on literal runs
+        std::vector<uint8_t> intermediate;
+        // Token stream: 0x00 = literal byte follows, 0x01 = match (offset:16, length:16), 0x02 = RLE (byte, count:16)
+        for (size_t i = 0; i < tokens.size(); i++) {
+            if (tokens[i].isLiteral) {
+                // Check for RLE run
+                size_t runLen = 1;
+                while (i + runLen < tokens.size() && tokens[i + runLen].isLiteral &&
+                       tokens[i + runLen].literal == tokens[i].literal && runLen < 65535) {
+                    runLen++;
+                }
+                if (runLen >= 4) {
+                    intermediate.push_back(0x02);
+                    intermediate.push_back(tokens[i].literal);
+                    intermediate.push_back((runLen >> 8) & 0xFF);
+                    intermediate.push_back(runLen & 0xFF);
+                    i += runLen - 1;
+                } else {
+                    for (size_t j = 0; j < runLen; j++) {
+                        intermediate.push_back(0x00);
+                        intermediate.push_back(tokens[i + j].literal);
+                    }
+                    i += runLen - 1;
+                }
+            } else {
+                intermediate.push_back(0x01);
+                intermediate.push_back((tokens[i].offset >> 8) & 0xFF);
+                intermediate.push_back(tokens[i].offset & 0xFF);
+                intermediate.push_back((tokens[i].length >> 8) & 0xFF);
+                intermediate.push_back(tokens[i].length & 0xFF);
+            }
+        }
+
+        // Phase 3: Huffman coding on intermediate stream
+        uint32_t freq[256] = {};
+        for (uint8_t b : intermediate) freq[b]++;
+
+        // Build Huffman tree
+        struct HN { uint32_t freq; int id; bool operator>(const HN& o) const { return freq > o.freq; } };
+        std::priority_queue<HN, std::vector<HN>, std::greater<HN>> pq;
+        for (int i = 0; i < 256; i++) {
+            if (freq[i] > 0) pq.push({freq[i], i});
+        }
+
+        // Store Huffman codes
+        std::string codes[256];
+        if (pq.size() == 1) {
+            codes[pq.top().id] = "0";
+        } else {
+            // Build tree using array-based approach
+            struct TreeNode { uint32_t freq; int left, right, parent; uint8_t byte; bool isLeaf; };
+            std::vector<TreeNode> tree;
+            std::priority_queue<std::pair<uint32_t,int>, std::vector<std::pair<uint32_t,int>>,
+                std::greater<std::pair<uint32_t,int>>> tpq;
+            for (int i = 0; i < 256; i++) {
+                if (freq[i] > 0) {
+                    int idx = (int)tree.size();
+                    tree.push_back({freq[i], -1, -1, -1, (uint8_t)i, true});
+                    tpq.push({freq[i], idx});
+                }
+            }
+            while (tpq.size() > 1) {
+                auto [f1, i1] = tpq.top(); tpq.pop();
+                auto [f2, i2] = tpq.top(); tpq.pop();
+                int idx = (int)tree.size();
+                tree.push_back({f1 + f2, i1, i2, -1, 0, false});
+                tree[i1].parent = idx;
+                tree[i2].parent = idx;
+                tpq.push({f1 + f2, idx});
+            }
+            // Extract codes by walking from leaves to root
+            for (int i = 0; i < (int)tree.size(); i++) {
+                if (!tree[i].isLeaf) continue;
+                std::string code;
+                int cur = i;
+                while (tree[cur].parent != -1) {
+                    int p = tree[cur].parent;
+                    code = (tree[p].left == cur ? "0" : "1") + code;
+                    cur = p;
+                }
+                codes[tree[i].byte] = code;
+            }
+        }
+
+        // Write compressed output
+        BitWriter bw;
+        for (uint8_t b : intermediate) {
+            for (char c : codes[b]) bw.writeBit(c == '1');
+        }
+        bw.flush();
+
+        // Build header + code table + compressed data
+        std::vector<uint8_t> output;
+        // Magic: VCMP
+        output.push_back('V'); output.push_back('C'); output.push_back('M'); output.push_back('P');
+        // Version
+        output.push_back(1);
+        // Method (1 = LZ77+RLE+Huffman)
+        output.push_back(1);
+        // Original size (4 bytes, big-endian)
+        output.push_back((srcLen >> 24) & 0xFF);
+        output.push_back((srcLen >> 16) & 0xFF);
+        output.push_back((srcLen >> 8) & 0xFF);
+        output.push_back(srcLen & 0xFF);
+        // Compressed huffman data size (4 bytes)
+        uint32_t huffSize = (uint32_t)bw.data.size();
+        output.push_back((huffSize >> 24) & 0xFF);
+        output.push_back((huffSize >> 16) & 0xFF);
+        output.push_back((huffSize >> 8) & 0xFF);
+        output.push_back(huffSize & 0xFF);
+        // Intermediate stream size (4 bytes) — needed for decoding bit count
+        uint32_t intSize = (uint32_t)intermediate.size();
+        output.push_back((intSize >> 24) & 0xFF);
+        output.push_back((intSize >> 16) & 0xFF);
+        output.push_back((intSize >> 8) & 0xFF);
+        output.push_back(intSize & 0xFF);
+        // Checksum (simple FNV-1a hash of original data)
+        uint32_t hash = 2166136261u;
+        for (size_t i = 0; i < srcLen; i++) { hash ^= src[i]; hash *= 16777619u; }
+        output.push_back((hash >> 24) & 0xFF);
+        output.push_back((hash >> 16) & 0xFF);
+        output.push_back((hash >> 8) & 0xFF);
+        output.push_back(hash & 0xFF);
+        // Huffman code table: [num_entries:16] then for each: [byte:8] [code_len:8] [code bits padded to bytes]
+        uint16_t numCodes = 0;
+        for (int i = 0; i < 256; i++) if (!codes[i].empty()) numCodes++;
+        output.push_back((numCodes >> 8) & 0xFF);
+        output.push_back(numCodes & 0xFF);
+        for (int i = 0; i < 256; i++) {
+            if (codes[i].empty()) continue;
+            output.push_back((uint8_t)i);
+            output.push_back((uint8_t)codes[i].size());
+            // Pack code bits
+            BitWriter cbw;
+            for (char c : codes[i]) cbw.writeBit(c == '1');
+            cbw.flush();
+            output.push_back((uint8_t)cbw.data.size());
+            for (uint8_t b : cbw.data) output.push_back(b);
+        }
+        // Compressed data
+        for (uint8_t b : bw.data) output.push_back(b);
+
+        // Return as string (binary-safe in Versscript)
+        return Value::makeString(std::string(output.begin(), output.end()));
+    });
+
+    // compress.inflate(data) — decompress VersCompress data
+    defFn(compress, "inflate", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("compress.inflate(data) requires compressed data");
+        std::string input = args[0]->toString();
+        if (input.empty()) return Value::makeString("");
+        if (input.size() < 22) throw std::runtime_error("compress.inflate: invalid data (too short)");
+
+        const uint8_t* d = reinterpret_cast<const uint8_t*>(input.data());
+        size_t dLen = input.size();
+
+        // Verify magic
+        if (d[0] != 'V' || d[1] != 'C' || d[2] != 'M' || d[3] != 'P')
+            throw std::runtime_error("compress.inflate: not VersCompress format (bad magic)");
+        if (d[4] != 1) throw std::runtime_error("compress.inflate: unsupported version");
+
+        // Read header
+        uint32_t origSize = (d[6] << 24) | (d[7] << 16) | (d[8] << 8) | d[9];
+        // uint32_t huffDataSize = (d[10] << 24) | (d[11] << 16) | (d[12] << 8) | d[13]; // available if needed
+        uint32_t intStreamSize = (d[14] << 24) | (d[15] << 16) | (d[16] << 8) | d[17];
+        uint32_t storedHash = (d[18] << 24) | (d[19] << 16) | (d[20] << 8) | d[21];
+
+        // Read Huffman code table
+        size_t pos = 22;
+        if (pos + 2 > dLen) throw std::runtime_error("compress.inflate: truncated code table header");
+        uint16_t numCodes = (d[pos] << 8) | d[pos + 1]; pos += 2;
+
+        // Build decode tree
+        struct DecNode { int left, right; uint8_t byte; bool isLeaf; };
+        std::vector<DecNode> dtree;
+        dtree.push_back({-1, -1, 0, false}); // root
+
+        for (int ci = 0; ci < numCodes; ci++) {
+            if (pos + 3 > dLen) throw std::runtime_error("compress.inflate: truncated code table");
+            uint8_t byte = d[pos++];
+            uint8_t codeLen = d[pos++];
+            uint8_t codeBytes = d[pos++];
+            if (pos + codeBytes > dLen) throw std::runtime_error("compress.inflate: truncated code bits");
+
+            // Read code bits
+            BitReader cbr(d + pos, codeBytes);
+            pos += codeBytes;
+
+            // Insert into tree
+            int node = 0;
+            for (int bi = 0; bi < codeLen; bi++) {
+                bool bit = cbr.readBit();
+                if (!bit) {
+                    if (dtree[node].left == -1) {
+                        dtree[node].left = (int)dtree.size();
+                        dtree.push_back({-1, -1, 0, false});
+                    }
+                    node = dtree[node].left;
+                } else {
+                    if (dtree[node].right == -1) {
+                        dtree[node].right = (int)dtree.size();
+                        dtree.push_back({-1, -1, 0, false});
+                    }
+                    node = dtree[node].right;
+                }
+            }
+            dtree[node].isLeaf = true;
+            dtree[node].byte = byte;
+        }
+
+        // Decode Huffman stream → intermediate
+        BitReader br(d + pos, dLen - pos);
+        std::vector<uint8_t> intermediate;
+        intermediate.reserve(intStreamSize);
+
+        // Special case: single code
+        bool singleCode = (numCodes == 1);
+
+        for (uint32_t si = 0; si < intStreamSize; si++) {
+            if (singleCode) {
+                if (!br.atEnd()) br.readBit();
+                intermediate.push_back(dtree[0].isLeaf ? dtree[0].byte :
+                    (dtree[0].left != -1 && dtree[dtree[0].left].isLeaf ? dtree[dtree[0].left].byte : 0));
+            } else {
+                int node = 0;
+                while (!dtree[node].isLeaf) {
+                    bool bit = br.readBit();
+                    node = bit ? dtree[node].right : dtree[node].left;
+                    if (node == -1) throw std::runtime_error("compress.inflate: corrupt Huffman data");
+                }
+                intermediate.push_back(dtree[node].byte);
+            }
+        }
+
+        // Decode intermediate → original via LZ77+RLE
+        std::vector<uint8_t> output;
+        output.reserve(origSize);
+        size_t ipos = 0;
+
+        while (ipos < intermediate.size()) {
+            uint8_t tag = intermediate[ipos++];
+            if (tag == 0x00) {
+                // Literal
+                if (ipos >= intermediate.size()) break;
+                output.push_back(intermediate[ipos++]);
+            } else if (tag == 0x01) {
+                // LZ77 match: offset:16, length:16
+                if (ipos + 4 > intermediate.size()) break;
+                uint16_t offset = (intermediate[ipos] << 8) | intermediate[ipos + 1]; ipos += 2;
+                uint16_t length = (intermediate[ipos] << 8) | intermediate[ipos + 1]; ipos += 2;
+                if (offset > output.size()) throw std::runtime_error("compress.inflate: invalid back-reference");
+                size_t start = output.size() - offset;
+                for (uint16_t li = 0; li < length; li++) {
+                    output.push_back(output[start + (li % offset)]);
+                }
+            } else if (tag == 0x02) {
+                // RLE: byte, count:16
+                if (ipos + 3 > intermediate.size()) break;
+                uint8_t byte = intermediate[ipos++];
+                uint16_t count = (intermediate[ipos] << 8) | intermediate[ipos + 1]; ipos += 2;
+                for (uint16_t ri = 0; ri < count; ri++) output.push_back(byte);
+            }
+        }
+
+        // Verify checksum
+        uint32_t chk = 2166136261u;
+        for (uint8_t b : output) { chk ^= b; chk *= 16777619u; }
+        if (chk != storedHash)
+            throw std::runtime_error("compress.inflate: checksum mismatch — data corrupted");
+
+        return Value::makeString(std::string(output.begin(), output.end()));
+    });
+
+    // compress.ratio(original, compressed) — calculate compression ratio as percentage
+    defFn(compress, "ratio", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("compress.ratio(original, compressed) requires 2 strings");
+        double origLen = (double)args[0]->toString().size();
+        double compLen = (double)args[1]->toString().size();
+        if (origLen == 0) return Value::makeFloat(0.0);
+        return Value::makeFloat((1.0 - compLen / origLen) * 100.0);
+    });
+
+    // compress.rle(data) — simple run-length encoding
     defFn(compress, "rle", [](std::vector<ValuePtr> args) -> ValuePtr {
         std::string s = args[0]->toString(), result;
         for (size_t i = 0; i < s.size();) {
@@ -2126,6 +2525,8 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         }
         return Value::makeString(result);
     });
+
+    // compress.unrle(data) — decode run-length encoding
     defFn(compress, "unrle", [](std::vector<ValuePtr> args) -> ValuePtr {
         std::string s = args[0]->toString(), result;
         for (size_t i = 0; i < s.size();) {
@@ -2135,6 +2536,306 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         }
         return Value::makeString(result);
     });
+
+    // compress.compressFile(inputPath, outputPath) — compress a file
+    defFn(compress, "compressFile", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("compress.compressFile(inputPath, outputPath)");
+        std::string inPath = args[0]->toString();
+        std::string outPath = args[1]->toString();
+        std::ifstream in(inPath, std::ios::binary);
+        if (!in) throw std::runtime_error("compress.compressFile: cannot open " + inPath);
+        std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+
+        // Call deflate internally
+        auto deflateArgs = std::vector<ValuePtr>{Value::makeString(data)};
+        // Re-implement compression inline (same algorithm)
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(data.data());
+        size_t srcLen = data.size();
+
+        struct LZ77Token { bool isLiteral; uint8_t literal; uint16_t offset; uint16_t length; };
+        std::vector<LZ77Token> tokens;
+        const size_t WINDOW = 32768, MAX_MATCH = 258, MIN_MATCH = 3;
+        std::unordered_map<uint32_t, std::vector<size_t>> hashTable;
+        auto hash3 = [](const uint8_t* p) -> uint32_t {
+            return (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+        };
+
+        size_t fpos = 0;
+        while (fpos < srcLen) {
+            size_t bestLen = 0, bestOff = 0;
+            if (fpos + MIN_MATCH <= srcLen) {
+                uint32_t h = hash3(src + fpos);
+                auto it = hashTable.find(h);
+                if (it != hashTable.end()) {
+                    for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+                        size_t mpos = *rit;
+                        if (fpos - mpos > WINDOW) break;
+                        size_t len = 0;
+                        while (len < MAX_MATCH && fpos + len < srcLen && src[mpos + len] == src[fpos + len]) len++;
+                        if (len > bestLen) { bestLen = len; bestOff = fpos - mpos; }
+                        if (bestLen >= MAX_MATCH) break;
+                    }
+                }
+                hashTable[h].push_back(fpos);
+                if (hashTable[h].size() > 64) hashTable[h].erase(hashTable[h].begin(), hashTable[h].begin() + 32);
+            }
+            if (bestLen >= MIN_MATCH) {
+                tokens.push_back({false, 0, (uint16_t)bestOff, (uint16_t)bestLen});
+                for (size_t i = 1; i < bestLen && fpos + i + MIN_MATCH <= srcLen; i++) {
+                    uint32_t h = hash3(src + fpos + i);
+                    hashTable[h].push_back(fpos + i);
+                    if (hashTable[h].size() > 64) hashTable[h].erase(hashTable[h].begin(), hashTable[h].begin() + 32);
+                }
+                fpos += bestLen;
+            } else { tokens.push_back({true, src[fpos], 0, 0}); fpos++; }
+        }
+
+        std::vector<uint8_t> intermediate;
+        for (size_t i = 0; i < tokens.size(); i++) {
+            if (tokens[i].isLiteral) {
+                size_t runLen = 1;
+                while (i + runLen < tokens.size() && tokens[i + runLen].isLiteral &&
+                       tokens[i + runLen].literal == tokens[i].literal && runLen < 65535) runLen++;
+                if (runLen >= 4) {
+                    intermediate.push_back(0x02);
+                    intermediate.push_back(tokens[i].literal);
+                    intermediate.push_back((runLen >> 8) & 0xFF);
+                    intermediate.push_back(runLen & 0xFF);
+                    i += runLen - 1;
+                } else {
+                    for (size_t j = 0; j < runLen; j++) { intermediate.push_back(0x00); intermediate.push_back(tokens[i + j].literal); }
+                    i += runLen - 1;
+                }
+            } else {
+                intermediate.push_back(0x01);
+                intermediate.push_back((tokens[i].offset >> 8) & 0xFF); intermediate.push_back(tokens[i].offset & 0xFF);
+                intermediate.push_back((tokens[i].length >> 8) & 0xFF); intermediate.push_back(tokens[i].length & 0xFF);
+            }
+        }
+
+        uint32_t freq[256] = {};
+        for (uint8_t b : intermediate) freq[b]++;
+
+        std::string codes[256];
+        struct TreeNode { uint32_t freq; int left, right, parent; uint8_t byte; bool isLeaf; };
+        std::vector<TreeNode> tree;
+        std::priority_queue<std::pair<uint32_t,int>, std::vector<std::pair<uint32_t,int>>,
+            std::greater<std::pair<uint32_t,int>>> tpq;
+        for (int i = 0; i < 256; i++) {
+            if (freq[i] > 0) {
+                int idx = (int)tree.size();
+                tree.push_back({freq[i], -1, -1, -1, (uint8_t)i, true});
+                tpq.push({freq[i], idx});
+            }
+        }
+        if (tpq.size() == 1) {
+            codes[tree[0].byte] = "0";
+        } else {
+            while (tpq.size() > 1) {
+                auto [f1, i1] = tpq.top(); tpq.pop();
+                auto [f2, i2] = tpq.top(); tpq.pop();
+                int idx = (int)tree.size();
+                tree.push_back({f1 + f2, i1, i2, -1, 0, false});
+                tree[i1].parent = idx; tree[i2].parent = idx;
+                tpq.push({f1 + f2, idx});
+            }
+            for (int i = 0; i < (int)tree.size(); i++) {
+                if (!tree[i].isLeaf) continue;
+                std::string code;
+                int cur = i;
+                while (tree[cur].parent != -1) {
+                    int p = tree[cur].parent;
+                    code = (tree[p].left == cur ? "0" : "1") + code;
+                    cur = p;
+                }
+                codes[tree[i].byte] = code;
+            }
+        }
+
+        struct BWr { std::vector<uint8_t> data; uint8_t cur = 0; int bp = 0;
+            void wb(bool b) { if (b) cur |= (1 << (7 - bp)); bp++; if (bp == 8) { data.push_back(cur); cur = 0; bp = 0; } }
+            void flush() { if (bp > 0) data.push_back(cur); }
+        } bw;
+        for (uint8_t b : intermediate) for (char c : codes[b]) bw.wb(c == '1');
+        bw.flush();
+
+        std::vector<uint8_t> output;
+        output.push_back('V'); output.push_back('C'); output.push_back('M'); output.push_back('P');
+        output.push_back(1); output.push_back(1);
+        for (int s = 24; s >= 0; s -= 8) output.push_back((srcLen >> s) & 0xFF);
+        uint32_t hs = (uint32_t)bw.data.size();
+        for (int s = 24; s >= 0; s -= 8) output.push_back((hs >> s) & 0xFF);
+        uint32_t is = (uint32_t)intermediate.size();
+        for (int s = 24; s >= 0; s -= 8) output.push_back((is >> s) & 0xFF);
+        uint32_t hash = 2166136261u;
+        for (size_t i = 0; i < srcLen; i++) { hash ^= src[i]; hash *= 16777619u; }
+        for (int s = 24; s >= 0; s -= 8) output.push_back((hash >> s) & 0xFF);
+        uint16_t nc = 0;
+        for (int i = 0; i < 256; i++) if (!codes[i].empty()) nc++;
+        output.push_back((nc >> 8) & 0xFF); output.push_back(nc & 0xFF);
+        for (int i = 0; i < 256; i++) {
+            if (codes[i].empty()) continue;
+            output.push_back((uint8_t)i); output.push_back((uint8_t)codes[i].size());
+            BWr cbw;
+            for (char c : codes[i]) cbw.wb(c == '1');
+            cbw.flush();
+            output.push_back((uint8_t)cbw.data.size());
+            for (uint8_t b : cbw.data) output.push_back(b);
+        }
+        for (uint8_t b : bw.data) output.push_back(b);
+
+        std::ofstream out(outPath, std::ios::binary);
+        if (!out) throw std::runtime_error("compress.compressFile: cannot write " + outPath);
+        out.write(reinterpret_cast<const char*>(output.data()), output.size());
+        out.close();
+
+        auto result = Value::makeObject();
+        result->objectValue["originalSize"] = Value::makeInt((int)srcLen);
+        result->objectValue["compressedSize"] = Value::makeInt((int)output.size());
+        result->objectValue["ratio"] = Value::makeFloat(srcLen > 0 ? (1.0 - (double)output.size() / srcLen) * 100.0 : 0.0);
+        result->objectValue["path"] = Value::makeString(outPath);
+        return result;
+    });
+
+    // compress.decompressFile(inputPath, outputPath) — decompress a file
+    defFn(compress, "decompressFile", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("compress.decompressFile(inputPath, outputPath)");
+        std::string inPath = args[0]->toString();
+        std::string outPath = args[1]->toString();
+        std::ifstream in(inPath, std::ios::binary);
+        if (!in) throw std::runtime_error("compress.decompressFile: cannot open " + inPath);
+        std::string compressed((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+
+        // Verify magic
+        if (compressed.size() < 22 || compressed[0] != 'V' || compressed[1] != 'C' || compressed[2] != 'M' || compressed[3] != 'P')
+            throw std::runtime_error("compress.decompressFile: not VersCompress format");
+
+        const uint8_t* d = reinterpret_cast<const uint8_t*>(compressed.data());
+        size_t dLen = compressed.size();
+        uint32_t origSize = (d[6] << 24) | (d[7] << 16) | (d[8] << 8) | d[9];
+        uint32_t intStreamSize = (d[14] << 24) | (d[15] << 16) | (d[16] << 8) | d[17];
+        uint32_t storedHash = (d[18] << 24) | (d[19] << 16) | (d[20] << 8) | d[21];
+
+        size_t fpos = 22;
+        uint16_t numCodes = (d[fpos] << 8) | d[fpos + 1]; fpos += 2;
+
+        struct DecNode { int left, right; uint8_t byte; bool isLeaf; };
+        std::vector<DecNode> dtree;
+        dtree.push_back({-1, -1, 0, false});
+
+        for (int ci = 0; ci < numCodes; ci++) {
+            uint8_t byte = d[fpos++];
+            uint8_t codeLen = d[fpos++];
+            uint8_t codeBytes = d[fpos++];
+            struct BR2 { const uint8_t* data; size_t sz; size_t bp2 = 0; int bit2 = 0;
+                BR2(const uint8_t* p, size_t s) : data(p), sz(s) {}
+                bool rb() { if (bp2 >= sz) return false; bool b = (data[bp2] >> (7 - bit2)) & 1; bit2++; if (bit2 == 8) { bit2 = 0; bp2++; } return b; }
+            } cbr(d + fpos, codeBytes);
+            fpos += codeBytes;
+            int node = 0;
+            for (int bi = 0; bi < codeLen; bi++) {
+                bool bit = cbr.rb();
+                if (!bit) {
+                    if (dtree[node].left == -1) { dtree[node].left = (int)dtree.size(); dtree.push_back({-1, -1, 0, false}); }
+                    node = dtree[node].left;
+                } else {
+                    if (dtree[node].right == -1) { dtree[node].right = (int)dtree.size(); dtree.push_back({-1, -1, 0, false}); }
+                    node = dtree[node].right;
+                }
+            }
+            dtree[node].isLeaf = true; dtree[node].byte = byte;
+        }
+
+        struct BR3 { const uint8_t* data; size_t sz; size_t bp3 = 0; int bit3 = 0;
+            BR3(const uint8_t* p, size_t s) : data(p), sz(s) {}
+            bool rb() { if (bp3 >= sz) return false; bool b = (data[bp3] >> (7 - bit3)) & 1; bit3++; if (bit3 == 8) { bit3 = 0; bp3++; } return b; }
+            bool atEnd() const { return bp3 >= sz; }
+        } br(d + fpos, dLen - fpos);
+
+        bool singleCode = (numCodes == 1);
+        std::vector<uint8_t> intermediate;
+        intermediate.reserve(intStreamSize);
+        for (uint32_t si = 0; si < intStreamSize; si++) {
+            if (singleCode) {
+                if (!br.atEnd()) br.rb();
+                intermediate.push_back(dtree[0].isLeaf ? dtree[0].byte :
+                    (dtree[0].left != -1 && dtree[dtree[0].left].isLeaf ? dtree[dtree[0].left].byte : 0));
+            } else {
+                int node = 0;
+                while (!dtree[node].isLeaf) {
+                    bool bit = br.rb();
+                    node = bit ? dtree[node].right : dtree[node].left;
+                    if (node == -1) throw std::runtime_error("compress.decompressFile: corrupt data");
+                }
+                intermediate.push_back(dtree[node].byte);
+            }
+        }
+
+        std::vector<uint8_t> output;
+        output.reserve(origSize);
+        size_t ipos = 0;
+        while (ipos < intermediate.size()) {
+            uint8_t tag = intermediate[ipos++];
+            if (tag == 0x00) { if (ipos >= intermediate.size()) break; output.push_back(intermediate[ipos++]); }
+            else if (tag == 0x01) {
+                if (ipos + 4 > intermediate.size()) break;
+                uint16_t offset = (intermediate[ipos] << 8) | intermediate[ipos + 1]; ipos += 2;
+                uint16_t length = (intermediate[ipos] << 8) | intermediate[ipos + 1]; ipos += 2;
+                size_t start = output.size() - offset;
+                for (uint16_t li = 0; li < length; li++) output.push_back(output[start + (li % offset)]);
+            }
+            else if (tag == 0x02) {
+                if (ipos + 3 > intermediate.size()) break;
+                uint8_t byte = intermediate[ipos++];
+                uint16_t count = (intermediate[ipos] << 8) | intermediate[ipos + 1]; ipos += 2;
+                for (uint16_t ri = 0; ri < count; ri++) output.push_back(byte);
+            }
+        }
+
+        uint32_t chk = 2166136261u;
+        for (uint8_t b : output) { chk ^= b; chk *= 16777619u; }
+        if (chk != storedHash) throw std::runtime_error("compress.decompressFile: checksum mismatch");
+
+        std::ofstream out(outPath, std::ios::binary);
+        if (!out) throw std::runtime_error("compress.decompressFile: cannot write " + outPath);
+        out.write(reinterpret_cast<const char*>(output.data()), output.size());
+        out.close();
+
+        auto result = Value::makeObject();
+        result->objectValue["originalSize"] = Value::makeInt((int)output.size());
+        result->objectValue["compressedSize"] = Value::makeInt((int)compressed.size());
+        result->objectValue["path"] = Value::makeString(outPath);
+        return result;
+    });
+
+    // compress.info(compressedData) — get compression metadata without decompressing
+    defFn(compress, "info", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("compress.info(data) requires compressed data");
+        std::string input = args[0]->toString();
+        if (input.size() < 22) throw std::runtime_error("compress.info: invalid data");
+        const uint8_t* d = reinterpret_cast<const uint8_t*>(input.data());
+        if (d[0] != 'V' || d[1] != 'C' || d[2] != 'M' || d[3] != 'P')
+            throw std::runtime_error("compress.info: not VersCompress format");
+
+        auto result = Value::makeObject();
+        result->objectValue["format"] = Value::makeString("VersCompress");
+        result->objectValue["version"] = Value::makeInt(d[4]);
+        std::string methods[] = {"none", "LZ77+RLE+Huffman"};
+        result->objectValue["method"] = Value::makeString(d[5] < 2 ? methods[d[5]] : "unknown");
+        uint32_t origSize = (d[6] << 24) | (d[7] << 16) | (d[8] << 8) | d[9];
+        result->objectValue["originalSize"] = Value::makeInt((int)origSize);
+        result->objectValue["compressedSize"] = Value::makeInt((int)input.size());
+        result->objectValue["ratio"] = Value::makeFloat(origSize > 0 ? (1.0 - (double)input.size() / origSize) * 100.0 : 0.0);
+        // Checksum
+        uint32_t hash = (d[18] << 24) | (d[19] << 16) | (d[20] << 8) | d[21];
+        std::ostringstream oss;
+        oss << std::hex << std::setfill('0') << std::setw(8) << hash;
+        result->objectValue["checksum"] = Value::makeString(oss.str());
+        return result;
+    });
+
     env->define("compress", compress);
     env->define("zip", compress);
     

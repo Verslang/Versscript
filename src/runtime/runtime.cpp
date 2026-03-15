@@ -1088,6 +1088,20 @@ ValuePtr Runtime::evalImport(ASTNodePtr node, std::shared_ptr<Environment> env) 
         if (module) {
             std::string name = node->alias.empty() ? node->moduleName : node->alias;
             env->define(name, module);
+            // Also spread members into scope for direct access
+            if (node->alias.empty() && module->type == ValueType::OBJECT) {
+                std::string srcName = "@" + node->author + ":" + node->moduleName;
+                for (const auto& [memberName, memberVal] : module->objectValue) {
+                    if (memberName == "__meta__") continue;
+                    auto it = importedNames_.find(memberName);
+                    if (it != importedNames_.end() && it->second != srcName) {
+                        throw std::runtime_error("Import conflict: '" + memberName +
+                            "' is exported by both '" + it->second + "' and '" + srcName + "'");
+                    }
+                    importedNames_[memberName] = srcName;
+                    env->define(memberName, memberVal);
+                }
+            }
         }
     } else if (node->type == NodeType::IMPORT_FILE) {
         // Import a .vs file
@@ -1108,11 +1122,24 @@ ValuePtr Runtime::evalImport(ASTNodePtr node, std::shared_ptr<Environment> env) 
             if (val) env->define(name, val);
         }
     } else {
-        // Import module
+        // Import module: import moduleName [-as alias]
         ValuePtr module = modules_.loadModule(node->moduleName, env);
         if (module) {
             std::string name = node->alias.empty() ? node->moduleName : node->alias;
             env->define(name, module);
+            // When no alias: also spread all exported members into calling scope
+            if (node->alias.empty() && module->type == ValueType::OBJECT) {
+                for (const auto& [memberName, memberVal] : module->objectValue) {
+                    if (memberName == "__meta__") continue;
+                    auto it = importedNames_.find(memberName);
+                    if (it != importedNames_.end() && it->second != node->moduleName) {
+                        throw std::runtime_error("Import conflict: '" + memberName +
+                            "' is exported by both '" + it->second + "' and '" + node->moduleName + "'");
+                    }
+                    importedNames_[memberName] = node->moduleName;
+                    env->define(memberName, memberVal);
+                }
+            }
         }
     }
     return Value::makeNone();

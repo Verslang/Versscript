@@ -2,7 +2,7 @@
     "name": "versscript",
     "displayName": "Versscript",
     "description": "Language support for Versscript (.vs, .verss) - syntax highlighting, autocomplete, IntelliSense, and debugging",
-    "version": "1.7.0",
+    "version": "2.0.0",
     "publisher": "lonidev",
     "icon": "icon.png",
     "engines": {
@@ -54,7 +54,11 @@
                 "id": "versscript-config",
                 "aliases": ["Versscript Config"],
                 "extensions": [".vconf", ".vsettings"],
-                "filenames": ["versscript.vconf", "versscript.vsettings"],
+                "filenames": ["versscript.vconf", "versscript.vsettings", "verscript_config.json"],
+                "icon": {
+                    "light": "./icons/versscript-config.svg",
+                    "dark": "./icons/versscript-config.svg"
+                },
                 "configuration": "./language-configuration.json"
             }
         ],
@@ -75,6 +79,11 @@
                 "language": "versscript-obfuscated",
                 "scopeName": "source.versscript",
                 "path": "./syntaxes/versscript.tmLanguage.json"
+            },
+            {
+                "language": "versscript-config",
+                "scopeName": "source.versscript-config",
+                "path": "./syntaxes/versscript-config.tmLanguage.json"
             }
         ],
         "snippets": [

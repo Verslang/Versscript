@@ -1945,6 +1945,306 @@ function activate(context) {
 
     context.subscriptions.push(settingsProvider, vconfProvider);
 
+    // ==================== Go to Definition ====================
+    const definitionProvider = vscode.languages.registerDefinitionProvider('versscript', {
+        provideDefinition(document, position, token) {
+            const fs = require('fs');
+            const pathMod = require('path');
+            const line = document.lineAt(position).text;
+            const text = document.getText();
+            const docDir = pathMod.dirname(document.uri.fsPath);
+
+            // Get the word under cursor
+            const wordRange = document.getWordRangeAtPosition(position, /[a-zA-Z_]\w*/);
+            if (!wordRange) return null;
+            const word = document.getText(wordRange);
+
+            // ---- A. require("path") — jump to the file ----
+            const requireMatch = line.match(/require\s*\(\s*"([^"]+)"\s*\)/);
+            if (requireMatch) {
+                const reqStr = requireMatch[1];
+                const reqStart = line.indexOf('"' + reqStr + '"');
+                // Check if cursor is on the path string
+                if (position.character >= reqStart && position.character <= reqStart + reqStr.length + 2) {
+                    const resolved = _resolveModulePath(docDir, reqStr);
+                    if (resolved && fs.existsSync(resolved)) {
+                        return new vscode.Location(vscode.Uri.file(resolved), new vscode.Position(0, 0));
+                    }
+                }
+            }
+
+            // ---- B. import moduleName — jump to module file ----
+            const importMatch = line.match(/^(\s*)import\s+(?:module:)?(\w+)/);
+            if (importMatch) {
+                const modName = importMatch[2];
+                if (word === modName) {
+                    // Check native .vs modules
+                    const resolved = _resolveNativeModulePath(modName);
+                    if (resolved && fs.existsSync(resolved)) {
+                        return new vscode.Location(vscode.Uri.file(resolved), new vscode.Position(0, 0));
+                    }
+                }
+            }
+
+            // ---- C. import @author:name — jump to community module ----
+            const communityImportMatch = line.match(/^(\s*)import\s+@(\w+):(\w+)/);
+            if (communityImportMatch) {
+                const modName = communityImportMatch[3];
+                if (word === modName) {
+                    const resolved = _resolveNativeModulePath(modName);
+                    if (resolved && fs.existsSync(resolved)) {
+                        return new vscode.Location(vscode.Uri.file(resolved), new vscode.Position(0, 0));
+                    }
+                }
+            }
+
+            // ---- D. module.member — jump to member in module file ----
+            const dotAccess = line.substring(0, position.character + word.length).match(/(\w+)\.(\w+)$/);
+            if (dotAccess) {
+                const objName = dotAccess[1];
+                const memberName = dotAccess[2];
+                if (word === memberName) {
+                    // Resolve which module objName refers to
+                    let moduleName = objName;
+                    const aliasMatch = text.match(new RegExp(`import\\s+(?:module:)?(\\w+)\\s+-as\\s+${objName}\\b`));
+                    if (aliasMatch) moduleName = aliasMatch[1];
+
+                    // Check if it's a require alias
+                    const reqAliasMatch = text.match(new RegExp(`(?:var|let|const)\\s+${objName}\\s*=\\s*require\\s*\\(\\s*"([^"]+)"\\s*\\)`));
+                    let resolvedPath = null;
+                    if (reqAliasMatch) {
+                        resolvedPath = _resolveModulePath(docDir, reqAliasMatch[1]);
+                    } else {
+                        resolvedPath = _resolveNativeModulePath(moduleName);
+                    }
+
+                    if (resolvedPath && fs.existsSync(resolvedPath)) {
+                        const loc = _findSymbolInFile(resolvedPath, memberName);
+                        if (loc) return loc;
+                        // Also check the module directory for sub-files
+                        const moduleDir = pathMod.dirname(resolvedPath);
+                        const subLoc = _findSymbolInModuleDir(moduleDir, memberName, resolvedPath);
+                        if (subLoc) return subLoc;
+                    }
+
+                    // If objName is a local variable with object properties, look for it locally
+                    const localObjDef = _findLocalDefinition(document, objName);
+                    if (localObjDef) return localObjDef;
+                }
+            }
+
+            // ---- E. Local definition — same file ----
+            const localDef = _findLocalDefinition(document, word);
+            if (localDef) return localDef;
+
+            // ---- F. Spread-imported symbol — find in imported modules ----
+            const spreadDef = _findSpreadImportDefinition(document, word, docDir);
+            if (spreadDef) return spreadDef;
+
+            return null;
+        }
+    });
+
+    /**
+     * Find a symbol definition within a single file.
+     * Returns Location or null.
+     */
+    function _findSymbolInFile(filePath, symbolName) {
+        const fs = require('fs');
+        try {
+            const content = fs.readFileSync(filePath, 'utf-8');
+            const lines = content.split('\n');
+            const uri = vscode.Uri.file(filePath);
+
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+
+                // func/function declaration
+                const funcMatch = line.match(new RegExp(`\\b(?:func|function)\\s+(${symbolName})\\b`));
+                if (funcMatch) {
+                    const col = line.indexOf(funcMatch[1], line.indexOf(funcMatch[0]));
+                    return new vscode.Location(uri, new vscode.Position(i, col));
+                }
+
+                // var/let/const declaration
+                const varMatch = line.match(new RegExp(`\\b(?:var|let|const)\\s+(${symbolName})\\b`));
+                if (varMatch) {
+                    const col = line.indexOf(varMatch[1], line.indexOf(varMatch[0]));
+                    return new vscode.Location(uri, new vscode.Position(i, col));
+                }
+
+                // class declaration
+                const classMatch = line.match(new RegExp(`\\bclass\\s+(${symbolName})\\b`));
+                if (classMatch) {
+                    const col = line.indexOf(classMatch[1], line.indexOf(classMatch[0]));
+                    return new vscode.Location(uri, new vscode.Position(i, col));
+                }
+
+                // exports.X = Y — if X matches, find what Y is
+                const exportMatch = line.match(new RegExp(`^\\s*exports\\.(${symbolName})\\s*=\\s*(\\w+)`));
+                if (exportMatch) {
+                    const actualName = exportMatch[2];
+                    // If stored name differs, look for that actual function/var
+                    if (actualName !== symbolName) {
+                        const innerLoc = _findSymbolInFile(filePath, actualName);
+                        if (innerLoc) return innerLoc;
+                    }
+                    // Otherwise point to export line
+                    const col = line.indexOf(exportMatch[1]);
+                    return new vscode.Location(uri, new vscode.Position(i, col));
+                }
+            }
+        } catch (e) { /* file read error */ }
+        return null;
+    }
+
+    /**
+     * Search all .vs files in a module directory for a symbol.
+     */
+    function _findSymbolInModuleDir(moduleDir, symbolName, excludePath) {
+        const fs = require('fs');
+        const pathMod = require('path');
+        try {
+            const files = fs.readdirSync(moduleDir);
+            for (const file of files) {
+                if (!file.endsWith('.vs') && !file.endsWith('.verss')) continue;
+                const fullPath = pathMod.join(moduleDir, file);
+                if (fullPath === excludePath) continue;
+                const loc = _findSymbolInFile(fullPath, symbolName);
+                if (loc) return loc;
+            }
+        } catch (e) { /* dir read error */ }
+        return null;
+    }
+
+    /**
+     * Find a local definition (function, variable, class, parameter) in the document.
+     */
+    function _findLocalDefinition(document, word) {
+        const text = document.getText();
+        const lines = text.split('\n');
+        const commentMode = getCommentMode(text);
+        const mask = buildMask(text, commentMode);
+        let offset = 0;
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+
+            // Function declaration
+            const funcRe = new RegExp(`\\b(?:func|function)\\s+(${word})\\s*\\(`);
+            const funcMatch = line.match(funcRe);
+            if (funcMatch && _isCode(mask, offset + line.indexOf(funcMatch[0]))) {
+                const col = line.indexOf(funcMatch[1], line.indexOf(funcMatch[0]));
+                return new vscode.Location(document.uri, new vscode.Position(i, col));
+            }
+
+            // Variable/constant declaration
+            const varRe = new RegExp(`\\b(?:var|let|const)\\s+(${word})\\b`);
+            const varMatch = line.match(varRe);
+            if (varMatch && _isCode(mask, offset + line.indexOf(varMatch[0]))) {
+                const col = line.indexOf(varMatch[1], line.indexOf(varMatch[0]));
+                return new vscode.Location(document.uri, new vscode.Position(i, col));
+            }
+
+            // Class declaration
+            const classRe = new RegExp(`\\bclass\\s+(${word})\\b`);
+            const classMatch = line.match(classRe);
+            if (classMatch && _isCode(mask, offset + line.indexOf(classMatch[0]))) {
+                const col = line.indexOf(classMatch[1], line.indexOf(classMatch[0]));
+                return new vscode.Location(document.uri, new vscode.Position(i, col));
+            }
+
+            // Function parameter (inside parentheses after func/function name)
+            const paramLineRe = /\b(?:func|function)\s+\w+\s*\(([^)]*)\)/;
+            const paramLineMatch = line.match(paramLineRe);
+            if (paramLineMatch && _isCode(mask, offset + line.indexOf(paramLineMatch[0]))) {
+                const params = paramLineMatch[1].split(',').map(p => p.trim());
+                for (const param of params) {
+                    const pName = param.replace(/\s*=.*$/, '').trim(); // strip default values
+                    if (pName === word) {
+                        const col = line.indexOf(pName, line.indexOf('('));
+                        return new vscode.Location(document.uri, new vscode.Position(i, col));
+                    }
+                }
+            }
+
+            // For-loop variable: for (var X ...) or for (X in ...) or for (X of ...)
+            const forVarRe = new RegExp(`\\bfor\\s*\\(\\s*(?:var\\s+)?(${word})\\b`);
+            const forMatch = line.match(forVarRe);
+            if (forMatch && _isCode(mask, offset + line.indexOf(forMatch[0]))) {
+                const col = line.indexOf(forMatch[1], line.indexOf('for'));
+                return new vscode.Location(document.uri, new vscode.Position(i, col));
+            }
+
+            offset += line.length + 1;
+        }
+
+        return null;
+    }
+
+    /**
+     * For a symbol that was spread into scope via `import moduleName`,
+     * find its definition in the imported module file.
+     */
+    function _findSpreadImportDefinition(document, word, docDir) {
+        const fs = require('fs');
+        const text = document.getText();
+
+        // Collect all imported module names
+        const imports = [];
+        const importRe = /import\s+(?:module:)?(\w+)(?:\s+-as\s+(\w+))?/g;
+        let im;
+        while ((im = importRe.exec(text)) !== null) {
+            if (!im[2]) { // no alias = functions are spread
+                imports.push(im[1]);
+            }
+        }
+        // Also check community imports without alias
+        const communityRe = /import\s+@\w+:(\w+)(?:\s+-as\s+(\w+))?/g;
+        while ((im = communityRe.exec(text)) !== null) {
+            if (!im[2]) imports.push(im[1]);
+        }
+
+        // Search each imported module for the symbol
+        for (const modName of imports) {
+            if (MODULES[modName]) {
+                // Built-in C++ module — no source file to navigate to
+                continue;
+            }
+            const resolved = _resolveNativeModulePath(modName);
+            if (resolved && fs.existsSync(resolved)) {
+                const loc = _findSymbolInFile(resolved, word);
+                if (loc) return loc;
+                // Search the module directory too
+                const pathMod = require('path');
+                const moduleDir = pathMod.dirname(resolved);
+                const subLoc = _findSymbolInModuleDir(moduleDir, word, resolved);
+                if (subLoc) return subLoc;
+            }
+        }
+
+        // Check require imports too
+        const requireRe = /(?:var|let|const)\s+\w+\s*=\s*require\s*\(\s*"([^"]+)"\s*\)/g;
+        while ((im = requireRe.exec(text)) !== null) {
+            const resolved = _resolveModulePath(docDir, im[1]);
+            if (resolved && fs.existsSync(resolved)) {
+                const loc = _findSymbolInFile(resolved, word);
+                if (loc) return loc;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Helper: check if a position is in code (not string/comment) using the mask.
+     */
+    function _isCode(mask, pos) {
+        return pos >= 0 && pos < mask.length && mask[pos] === 0;
+    }
+
+    context.subscriptions.push(definitionProvider);
+
     // ==================== Debugger Integration ====================
     const { VersscriptDebugAdapterFactory } = require('./debugAdapter');
 
