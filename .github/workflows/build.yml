@@ -10,13 +10,41 @@ permissions:
   contents: write
 
 jobs:
+  build-vsix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build VSIX
+        run: |
+          npm install -g @vscode/vsce
+          cd vscode-extension
+          vsce package --no-dependencies
+          cp *.vsix ../versscript-vscode.vsix
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: versscript-vsix
+          path: versscript-vscode.vsix
+
   build-windows:
+    needs: [build-vsix]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Download VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: versscript-vsix
 
       - name: Build
         run: |
@@ -57,6 +85,9 @@ jobs:
           if (Test-Path installer/install-windows2.bat) {
             Copy-Item installer/install-windows2.bat versscript-windows-x64/install.bat
           }
+          if (Test-Path versscript-vscode.vsix) {
+            Copy-Item versscript-vscode.vsix versscript-windows-x64/versscript-vscode.vsix
+          }
           Compress-Archive -Path versscript-windows-x64 -DestinationPath versscript-windows-x64.zip
 
       - uses: actions/upload-artifact@v4
@@ -65,9 +96,15 @@ jobs:
           path: versscript-windows-x64.zip
 
   build-linux:
+    needs: [build-vsix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: versscript-vsix
 
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake
@@ -89,6 +126,7 @@ jobs:
           cp -r docs versscript-linux-x64/docs 2>/dev/null || true
           cp installer/install-linux.sh versscript-linux-x64/install.sh
           chmod +x versscript-linux-x64/install.sh
+          cp versscript-vscode.vsix versscript-linux-x64/versscript-vscode.vsix 2>/dev/null || true
           tar -czf versscript-linux-x64.tar.gz versscript-linux-x64
 
       - uses: actions/upload-artifact@v4
@@ -97,9 +135,15 @@ jobs:
           path: versscript-linux-x64.tar.gz
 
   build-macos-intel:
+    needs: [build-vsix]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: versscript-vsix
 
       - name: Build
         run: |
@@ -118,6 +162,7 @@ jobs:
           cp -r docs versscript-macos-x64/docs 2>/dev/null || true
           cp installer/install-mac.sh versscript-macos-x64/install.sh
           chmod +x versscript-macos-x64/install.sh
+          cp versscript-vscode.vsix versscript-macos-x64/versscript-vscode.vsix 2>/dev/null || true
           tar -czf versscript-macos-x64.tar.gz versscript-macos-x64
 
       - uses: actions/upload-artifact@v4
@@ -126,9 +171,15 @@ jobs:
           path: versscript-macos-x64.tar.gz
 
   build-macos-arm:
+    needs: [build-vsix]
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: versscript-vsix
 
       - name: Build
         run: |
@@ -147,6 +198,7 @@ jobs:
           cp -r docs versscript-macos-arm64/docs 2>/dev/null || true
           cp installer/install-mac.sh versscript-macos-arm64/install.sh
           chmod +x versscript-macos-arm64/install.sh
+          cp versscript-vscode.vsix versscript-macos-arm64/versscript-vscode.vsix 2>/dev/null || true
           tar -czf versscript-macos-arm64.tar.gz versscript-macos-arm64
 
       - uses: actions/upload-artifact@v4
@@ -156,7 +208,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-linux, build-macos-intel, build-macos-arm]
+    needs: [build-vsix, build-windows, build-linux, build-macos-intel, build-macos-arm]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -172,3 +224,4 @@ jobs:
             versscript-linux-x64.tar.gz
             versscript-macos-x64.tar.gz
             versscript-macos-arm64.tar.gz
+            versscript-vscode.vsix
