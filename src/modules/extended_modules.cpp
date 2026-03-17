@@ -209,6 +209,32 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     defFn(mod, "argv", [](std::vector<ValuePtr>) -> ValuePtr {
         return Value::makeArray(); // Script args not accessible here
     });
+    defFn(mod, "execCapture", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        std::string cmd = args[0]->toString();
+        std::array<char, 4096> buffer;
+        std::string output;
+        int exitCode = -1;
+#ifdef _WIN32
+        FILE* pipe = _popen(cmd.c_str(), "r");
+#else
+        FILE* pipe = popen(cmd.c_str(), "r");
+#endif
+        if (!pipe) return Value::makeNull();
+        while (fgets(buffer.data(), buffer.size(), pipe) != nullptr) {
+            output += buffer.data();
+        }
+#ifdef _WIN32
+        exitCode = _pclose(pipe);
+#else
+        int status = pclose(pipe);
+        exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+        auto result = Value::makeObject();
+        result->objectValue["stdout"] = Value::makeString(output);
+        result->objectValue["exitCode"] = Value::makeInt(exitCode);
+        return result;
+    });
     env->define("process", mod);
 }
 

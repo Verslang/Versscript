@@ -1,0 +1,15 @@
+{
+  "name": "mediaconvert",
+  "version": "1.0.0",
+  "description": "File conversion module — video, audio, image, and document format conversion for Versscript",
+  "type": "module",
+  "root": "main.vs",
+  "author": "Lonidev",
+  "license": "MIT",
+  "commentMode": "javascript",
+  "dependencies": {},
+  "scripts": {
+    "check": "verss check main.vs",
+    "obfuscate": "verss obfuscate main.vs -o main.obf.vs"
+  }
+}

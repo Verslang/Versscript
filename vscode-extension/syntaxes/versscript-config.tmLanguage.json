@@ -1,0 +1,8 @@
+{
+    "scopeName": "source.versscript-config",
+    "patterns": [
+        {
+            "include": "source.json"
+        }
+    ]
+}

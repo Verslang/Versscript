@@ -2575,6 +2575,52 @@ void ModuleLoader::registerFileModule(std::shared_ptr<Environment> env) {
     // file.lineCount(path) - Alias for count
     file->objectValue["lineCount"] = file->objectValue["count"];
     
+    // file.readBytes(path) - Read file as byte array (binary)
+    file->objectValue["readBytes"] = Value::makeNativeFunction("file.readBytes",
+        [rt](std::vector<ValuePtr> args) -> ValuePtr {
+            if (args.empty()) return Value::makeNull();
+            if (rt) rt->permissions().check("file.read");
+            std::ifstream fin(args[0]->toString(), std::ios::binary);
+            if (!fin) return Value::makeNull();
+            std::vector<char> data((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+            auto arr = Value::makeArray();
+            arr->arrayValue.reserve(data.size());
+            for (unsigned char c : data) arr->arrayValue.push_back(Value::makeInt(c));
+            return arr;
+        });
+    
+    // file.writeBytes(path, byteArray) - Write byte array to file (binary)
+    file->objectValue["writeBytes"] = Value::makeNativeFunction("file.writeBytes",
+        [rt](std::vector<ValuePtr> args) -> ValuePtr {
+            if (args.size() < 2) return Value::makeBool(false);
+            if (rt) rt->permissions().check("file.write");
+            std::ofstream fout(args[0]->toString(), std::ios::binary);
+            if (!fout) return Value::makeBool(false);
+            auto& arr = args[1]->arrayValue;
+            for (auto& v : arr) fout.put(static_cast<char>(v->toInt() & 0xFF));
+            return Value::makeBool(true);
+        });
+    
+    // file.size(path) - Get file size in bytes
+    file->objectValue["size"] = Value::makeNativeFunction("file.size",
+        [](std::vector<ValuePtr> args) -> ValuePtr {
+            if (args.empty()) return Value::makeInt(0);
+            try { return Value::makeInt(std::filesystem::file_size(args[0]->toString())); }
+            catch (...) { return Value::makeInt(0); }
+        });
+    
+    // file.copy(src, dest) - Copy a file
+    file->objectValue["copy"] = Value::makeNativeFunction("file.copy",
+        [rt](std::vector<ValuePtr> args) -> ValuePtr {
+            if (args.size() < 2) return Value::makeBool(false);
+            if (rt) rt->permissions().check("file.write");
+            try {
+                std::filesystem::copy(args[0]->toString(), args[1]->toString(),
+                    std::filesystem::copy_options::overwrite_existing);
+                return Value::makeBool(true);
+            } catch (...) { return Value::makeBool(false); }
+        });
+    
     env->define("file", file);
     env->define("fs", file); // alias
 }
