@@ -66,7 +66,8 @@ jobs:
             src/compiler/compiler.cpp `
             src/debugger/debugger.cpp `
             /Fe:"build/verss.exe" /Fo:"build/" `
-            ws2_32.lib bcrypt.lib psapi.lib user32.lib gdi32.lib shell32.lib
+            ws2_32.lib bcrypt.lib psapi.lib user32.lib gdi32.lib shell32.lib `
+            d3d11.lib mfplat.lib mfreadwrite.lib mfuuid.lib mf.lib ole32.lib
 
       - name: Package
         run: |

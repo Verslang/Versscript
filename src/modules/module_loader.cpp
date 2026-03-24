@@ -4189,6 +4189,7 @@ void ModuleLoader::registerMediaModule(std::shared_ptr<Environment> env) {
             }
 
             // Parse options
+#ifdef _WIN32
             UINT32 targetBitrate = 5000000; // 5 Mbps
             UINT32 targetWidth = 0, targetHeight = 0; // 0 = keep original
             UINT32 audioBitrate = 192000;
@@ -4199,8 +4200,6 @@ void ModuleLoader::registerMediaModule(std::shared_ptr<Environment> env) {
                 if (opts.count("height")) targetHeight = (UINT32)opts["height"]->toInt();
                 if (opts.count("audioBitrate")) audioBitrate = (UINT32)opts["audioBitrate"]->toInt();
             }
-
-#ifdef _WIN32
             HRESULT hr;
             CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
             MFStartup(MF_VERSION);
