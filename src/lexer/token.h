@@ -35,6 +35,9 @@ enum class TokenType {
     INCREMENT, DECREMENT,
     DOT, ARROW, COLON, DOUBLE_COLON,
     QUESTION, NULLCOAL,
+    PIPE_ARROW,      // |>
+    OPTIONAL_CHAIN,  // ?.
+    SPREAD,          // ...
     AT,
 
     // Delimiters
@@ -108,6 +111,8 @@ inline std::string tokenTypeToString(TokenType t) {
         {TokenType::LBRACE, "{"}, {TokenType::RBRACE, "}"},
         {TokenType::LBRACKET, "["}, {TokenType::RBRACKET, "]"},
         {TokenType::AT, "@"},
+        {TokenType::PIPE_ARROW, "|>"}, {TokenType::OPTIONAL_CHAIN, "?."},
+        {TokenType::SPREAD, "..."},
         {TokenType::END_OF_FILE, "EOF"}, {TokenType::ERROR, "ERROR"},
     };
     auto it = names.find(t);

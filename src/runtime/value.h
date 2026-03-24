@@ -78,6 +78,9 @@ struct Value {
     std::unordered_map<std::string, ValuePtr> properties;
     std::shared_ptr<ClassDef> instanceClass;
     
+    // Metadata
+    bool frozen = false;
+    
     Value() : type(ValueType::NONE) {}
     
     static ValuePtr makeNone() {

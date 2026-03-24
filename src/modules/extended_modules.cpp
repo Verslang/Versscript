@@ -613,7 +613,7 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         double val = args[0]->toNumber(), lo = args[1]->toNumber(), hi = args[2]->toNumber();
         return Value::makeFloat(std::max(lo, std::min(val, hi)));
     });
-    defFn(mod, "map", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(mod, "mapRange", [](std::vector<ValuePtr> args) -> ValuePtr {
         if (args.size() < 5) return Value::makeFloat(0);
         double val = args[0]->toNumber(), inMin = args[1]->toNumber(), inMax = args[2]->toNumber(),
                outMin = args[3]->toNumber(), outMax = args[4]->toNumber();

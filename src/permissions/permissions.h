@@ -37,9 +37,21 @@ public:
     // Get all registered permissions
     static const std::unordered_map<std::string, std::string>& allPermissions();
 
+    // Port management
+    bool isPortAllowed(int port) const;
+    void setAllowedPorts(const std::string& portSpec);
+    void addAllowedPort(int port);
+
+    // Module custom settings
+    void setModuleSetting(const std::string& module, const std::string& key, const std::string& value);
+    std::string getModuleSetting(const std::string& module, const std::string& key) const;
+    bool hasModuleSetting(const std::string& module, const std::string& key) const;
+
 private:
     std::unordered_set<std::string> granted_;
     bool override_ = false;
+    std::unordered_set<int> allowedPorts_;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> moduleSettings_;
 };
 
 } // namespace versscript

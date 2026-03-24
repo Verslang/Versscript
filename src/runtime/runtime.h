@@ -128,6 +128,8 @@ private:
     ValuePtr evalLambda(ASTNodePtr node, std::shared_ptr<Environment> env);
     ValuePtr evalTernary(ASTNodePtr node, std::shared_ptr<Environment> env);
     ValuePtr evalNullCoalesce(ASTNodePtr node, std::shared_ptr<Environment> env);
+    ValuePtr evalPipeExpr(ASTNodePtr node, std::shared_ptr<Environment> env);
+    ValuePtr evalOptionalMemberExpr(ASTNodePtr node, std::shared_ptr<Environment> env);
     ValuePtr evalSettings(ASTNodePtr node, std::shared_ptr<Environment> env);
     ValuePtr evalPermissions(ASTNodePtr node, std::shared_ptr<Environment> env);
     

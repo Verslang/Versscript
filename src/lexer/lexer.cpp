@@ -379,6 +379,7 @@ std::vector<Token> Lexer::tokenize() {
             case '|':
                 advance();
                 if (current() == '|') { advance(); tokens.push_back(Token(TokenType::OR_OP, "||", startLine, startCol, filename_)); }
+                else if (current() == '>') { advance(); tokens.push_back(Token(TokenType::PIPE_ARROW, "|>", startLine, startCol, filename_)); }
                 else { tokens.push_back(Token(TokenType::BITOR, "|", startLine, startCol, filename_)); }
                 continue;
             case '^':
@@ -392,6 +393,7 @@ std::vector<Token> Lexer::tokenize() {
             case '?':
                 advance();
                 if (current() == '?') { advance(); tokens.push_back(Token(TokenType::NULLCOAL, "??", startLine, startCol, filename_)); }
+                else if (current() == '.') { advance(); tokens.push_back(Token(TokenType::OPTIONAL_CHAIN, "?.", startLine, startCol, filename_)); }
                 else { tokens.push_back(Token(TokenType::QUESTION, "?", startLine, startCol, filename_)); }
                 continue;
             case '(':
@@ -409,7 +411,10 @@ std::vector<Token> Lexer::tokenize() {
             case ',':
                 advance(); tokens.push_back(Token(TokenType::COMMA, ",", startLine, startCol, filename_)); continue;
             case '.':
-                advance(); tokens.push_back(Token(TokenType::DOT, ".", startLine, startCol, filename_)); continue;
+                advance();
+                if (current() == '.' && peek(1) == '.') { advance(); advance(); tokens.push_back(Token(TokenType::SPREAD, "...", startLine, startCol, filename_)); }
+                else { tokens.push_back(Token(TokenType::DOT, ".", startLine, startCol, filename_)); }
+                continue;
             case ':':
                 advance();
                 if (current() == ':') { advance(); tokens.push_back(Token(TokenType::DOUBLE_COLON, "::", startLine, startCol, filename_)); }

@@ -198,7 +198,28 @@ ASTNodePtr Parser::parsePermissionsDeclaration() {
     auto node = makeNode(NodeType::PERMISSIONS_DECLARATION, current());
     int startLine = current().line;
     advance(); // skip "Permissions"
-    expect(TokenType::COLON, "Expected ':' after Permissions");
+    
+    // Block syntax: Permissions { allow perm1; deny perm2; }
+    if (check(TokenType::LBRACE)) {
+        advance(); // skip {
+        std::string permSpec;
+        while (!isAtEnd() && !check(TokenType::RBRACE)) {
+            skipStatementTerminators();
+            if (check(TokenType::RBRACE)) break;
+            permSpec += current().value + " ";
+            advance();
+            // Consume semicolons as delimiters within the block
+            if (check(TokenType::SEMICOLON)) advance();
+        }
+        if (check(TokenType::RBRACE)) advance(); // skip }
+        node->stringValue = permSpec;
+        return node;
+    }
+    
+    // Colon syntax: Permissions: perm1 perm2
+    if (check(TokenType::COLON)) {
+        advance(); // skip :
+    }
     // Read permission spec: could be "* allow" or specific perms
     // Stop at semicolon, section sign, or when we move to a new line
     std::string permSpec;
@@ -752,7 +773,7 @@ ASTNodePtr Parser::parseAssignment() {
 }
 
 ASTNodePtr Parser::parseTernary() {
-    auto expr = parseNullCoalesce();
+    auto expr = parsePipe();
     if (match(TokenType::QUESTION)) {
         auto node = makeNode(NodeType::TERNARY_EXPR);
         node->condition = expr;
@@ -764,6 +785,17 @@ ASTNodePtr Parser::parseTernary() {
         return node;
     }
     return expr;
+}
+
+ASTNodePtr Parser::parsePipe() {
+    auto left = parseNullCoalesce();
+    while (match(TokenType::PIPE_ARROW)) {
+        auto node = makeNode(NodeType::PIPE_EXPR);
+        node->left = left;
+        node->right = parseNullCoalesce();
+        left = node;
+    }
+    return left;
 }
 
 ASTNodePtr Parser::parseNullCoalesce() {
@@ -943,8 +975,10 @@ ASTNodePtr Parser::parseCall() {
             call->arguments = parseArgumentList();
             expect(TokenType::RPAREN, "Expected ')' after arguments");
             expr = call;
-        } else if (match(TokenType::DOT)) {
-            auto member = makeNode(NodeType::MEMBER_EXPR);
+        } else if (check(TokenType::DOT) || check(TokenType::OPTIONAL_CHAIN)) {
+            bool isOptional = check(TokenType::OPTIONAL_CHAIN);
+            advance(); // consume DOT or OPTIONAL_CHAIN
+            auto member = makeNode(isOptional ? NodeType::OPTIONAL_MEMBER_EXPR : NodeType::MEMBER_EXPR);
             member->object = expr;
             // Allow identifiers and any keyword as property/method name
             if (check(TokenType::IDENTIFIER) || 
@@ -1106,7 +1140,13 @@ ASTNodePtr Parser::parseArrayLiteral() {
     expect(TokenType::LBRACKET, "Expected '['");
     
     while (!check(TokenType::RBRACKET) && !isAtEnd()) {
-        node->children.push_back(parseExpression());
+        if (match(TokenType::SPREAD)) {
+            auto spread = makeNode(NodeType::SPREAD_EXPR);
+            spread->left = parseExpression();
+            node->children.push_back(spread);
+        } else {
+            node->children.push_back(parseExpression());
+        }
         if (!check(TokenType::RBRACKET)) {
             expect(TokenType::COMMA, "Expected ','");
         }
@@ -1140,7 +1180,13 @@ std::vector<std::string> Parser::parseParameterList() {
 std::vector<ASTNodePtr> Parser::parseArgumentList() {
     std::vector<ASTNodePtr> args;
     while (!check(TokenType::RPAREN) && !isAtEnd()) {
-        args.push_back(parseExpression());
+        if (match(TokenType::SPREAD)) {
+            auto spread = makeNode(NodeType::SPREAD_EXPR);
+            spread->left = parseExpression();
+            args.push_back(spread);
+        } else {
+            args.push_back(parseExpression());
+        }
         if (!check(TokenType::RPAREN)) {
             expect(TokenType::COMMA, "Expected ','");
         }

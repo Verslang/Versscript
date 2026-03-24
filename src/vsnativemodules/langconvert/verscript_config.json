@@ -1,0 +1,14 @@
+{
+  "name": "langconvert",
+  "version": "1.0.0",
+  "description": "Language converter module — convert source code between programming languages",
+  "type": "module",
+  "root": "main.vs",
+  "author": "Lonidev",
+  "license": "MIT",
+  "commentMode": "javascript",
+  "dependencies": {},
+  "scripts": {
+    "check": "verss check main.vs"
+  }
+}

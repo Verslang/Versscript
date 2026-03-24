@@ -65,6 +65,7 @@ void Builtins::registerAll(std::shared_ptr<Environment> env, Runtime* rt) {
     registerEncoding(env, rt);
     registerAsync(env, rt);
     registerModuleSystem(env, rt);
+    registerUtility(env, rt);
 }
 
 // ==================== I/O Functions ====================
@@ -624,7 +625,7 @@ void Builtins::registerMath(std::shared_ptr<Environment> env, Runtime* rt) {
             double t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
             return Value::makeFloat(t * t * (3 - 2 * t));
         }},
-        {"map", [](std::vector<ValuePtr> args) -> ValuePtr {
+        {"mapRange", [](std::vector<ValuePtr> args) -> ValuePtr {
             double val = args[0]->toNumber();
             double inMin = args[1]->toNumber(), inMax = args[2]->toNumber();
             double outMin = args[3]->toNumber(), outMax = args[4]->toNumber();
@@ -2642,6 +2643,577 @@ void Builtins::registerModuleSystem(std::shared_ptr<Environment> env, Runtime* r
                 val = rt->callFunction(fns[i], {val}, rt->globalEnv());
             }
             return val;
+        });
+    });
+}
+
+// ==================== Utility Functions (50 new builtins) ====================
+void Builtins::registerUtility(std::shared_ptr<Environment> env, Runtime* rt) {
+    // 1. range(start, end, step?) — create array of numbers
+    defineFunc(env, "range", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeArray();
+        int start = 0, end = 0, step = 1;
+        if (args.size() == 1) { end = args[0]->toInt(); }
+        else { start = args[0]->toInt(); end = args[1]->toInt(); }
+        if (args.size() >= 3) step = args[2]->toInt();
+        if (step == 0) throw std::runtime_error("range: step cannot be 0");
+        auto arr = Value::makeArray();
+        if (step > 0) { for (int i = start; i < end; i += step) arr->arrayValue.push_back(Value::makeInt(i)); }
+        else { for (int i = start; i > end; i += step) arr->arrayValue.push_back(Value::makeInt(i)); }
+        return arr;
+    });
+
+    // 2. zip(arr1, arr2) — merge two arrays into array of pairs
+    defineFunc(env, "zip", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("zip(arr1, arr2)");
+        auto& a = args[0]->arrayValue;
+        auto& b = args[1]->arrayValue;
+        auto result = Value::makeArray();
+        size_t len = std::min(a.size(), b.size());
+        for (size_t i = 0; i < len; i++) {
+            auto pair = Value::makeArray();
+            pair->arrayValue.push_back(a[i]);
+            pair->arrayValue.push_back(b[i]);
+            result->arrayValue.push_back(pair);
+        }
+        return result;
+    });
+
+    // 3. enumerate(arr) — array of [index, value] pairs
+    defineFunc(env, "enumerate", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("enumerate(arr)");
+        auto result = Value::makeArray();
+        for (size_t i = 0; i < args[0]->arrayValue.size(); i++) {
+            auto pair = Value::makeArray();
+            pair->arrayValue.push_back(Value::makeInt((int)i));
+            pair->arrayValue.push_back(args[0]->arrayValue[i]);
+            result->arrayValue.push_back(pair);
+        }
+        return result;
+    });
+
+    // 4. map(arr, fn) — transform array elements
+    defineFunc(env, "map", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("map(arr, fn)");
+        auto result = Value::makeArray();
+        for (size_t i = 0; i < args[0]->arrayValue.size(); i++) {
+            result->arrayValue.push_back(rt->callFunction(args[1], {args[0]->arrayValue[i], Value::makeInt((int)i)}, rt->globalEnv()));
+        }
+        return result;
+    });
+
+    // 5. filter(arr, fn) — keep elements where fn returns true
+    defineFunc(env, "filter", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("filter(arr, fn)");
+        auto result = Value::makeArray();
+        for (auto& item : args[0]->arrayValue) {
+            auto res = rt->callFunction(args[1], {item}, rt->globalEnv());
+            if (res->toBool()) result->arrayValue.push_back(item);
+        }
+        return result;
+    });
+
+    // 6. reduce(arr, fn, initial?) — reduce array to single value
+    defineFunc(env, "reduce", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("reduce(arr, fn [, initial])");
+        auto& arr = args[0]->arrayValue;
+        size_t start = 0;
+        ValuePtr acc;
+        if (args.size() >= 3) { acc = args[2]; }
+        else { if (arr.empty()) throw std::runtime_error("reduce: empty array with no initial"); acc = arr[0]; start = 1; }
+        for (size_t i = start; i < arr.size(); i++) {
+            acc = rt->callFunction(args[1], {acc, arr[i], Value::makeInt((int)i)}, rt->globalEnv());
+        }
+        return acc;
+    });
+
+    // 7. any(arr, fn?) — true if any element is truthy or satisfies fn
+    defineFunc(env, "any", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeBool(false);
+        for (auto& item : args[0]->arrayValue) {
+            if (args.size() >= 2) { if (rt->callFunction(args[1], {item}, rt->globalEnv())->toBool()) return Value::makeBool(true); }
+            else { if (item->toBool()) return Value::makeBool(true); }
+        }
+        return Value::makeBool(false);
+    });
+
+    // 8. all(arr, fn?) — true if all elements are truthy or satisfy fn
+    defineFunc(env, "all", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeBool(true);
+        for (auto& item : args[0]->arrayValue) {
+            if (args.size() >= 2) { if (!rt->callFunction(args[1], {item}, rt->globalEnv())->toBool()) return Value::makeBool(false); }
+            else { if (!item->toBool()) return Value::makeBool(false); }
+        }
+        return Value::makeBool(true);
+    });
+
+    // 9. none(arr, fn?) — true if no elements are truthy or satisfy fn
+    defineFunc(env, "none", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeBool(true);
+        for (auto& item : args[0]->arrayValue) {
+            if (args.size() >= 2) { if (rt->callFunction(args[1], {item}, rt->globalEnv())->toBool()) return Value::makeBool(false); }
+            else { if (item->toBool()) return Value::makeBool(false); }
+        }
+        return Value::makeBool(true);
+    });
+
+    // 10. count(arr, fn?) — count elements matching predicate or total if no fn
+    defineFunc(env, "count", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeInt(0);
+        if (args.size() < 2) return Value::makeInt((int)args[0]->arrayValue.size());
+        int c = 0;
+        for (auto& item : args[0]->arrayValue) {
+            if (rt->callFunction(args[1], {item}, rt->globalEnv())->toBool()) c++;
+        }
+        return Value::makeInt(c);
+    });
+
+    // 11. sum(arr) — sum of all elements
+    defineFunc(env, "sum", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeInt(0);
+        double total = 0;
+        bool isInt = true;
+        for (auto& item : args[0]->arrayValue) {
+            total += item->toNumber();
+            if (item->type == ValueType::FLOAT) isInt = false;
+        }
+        return isInt ? Value::makeInt((int64_t)total) : Value::makeFloat(total);
+    });
+
+    // 12. product(arr) — product of all elements
+    defineFunc(env, "product", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeInt(1);
+        double total = 1;
+        for (auto& item : args[0]->arrayValue) total *= item->toNumber();
+        return Value::makeFloat(total);
+    });
+
+    // 13. flat(arr, depth?) — flatten nested arrays
+    std::function<void(ValuePtr, int, std::vector<ValuePtr>&)> flattenArr;
+    flattenArr = [&flattenArr](ValuePtr arr, int depth, std::vector<ValuePtr>& out) {
+        for (auto& item : arr->arrayValue) {
+            if (item->type == ValueType::ARRAY && depth > 0) flattenArr(item, depth - 1, out);
+            else out.push_back(item);
+        }
+    };
+    defineFunc(env, "flat", [flattenArr](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeArray();
+        int depth = args.size() >= 2 ? args[1]->toInt() : 1;
+        auto result = Value::makeArray();
+        flattenArr(args[0], depth, result->arrayValue);
+        return result;
+    });
+
+    // 14. chunk(arr, size) — split array into chunks
+    defineFunc(env, "chunk", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("chunk(arr, size)");
+        int size = args[1]->toInt();
+        if (size <= 0) throw std::runtime_error("chunk: size must be > 0");
+        auto result = Value::makeArray();
+        auto& arr = args[0]->arrayValue;
+        for (size_t i = 0; i < arr.size(); i += size) {
+            auto ch = Value::makeArray();
+            for (size_t j = i; j < arr.size() && j < i + size; j++) ch->arrayValue.push_back(arr[j]);
+            result->arrayValue.push_back(ch);
+        }
+        return result;
+    });
+
+    // 15. groupBy(arr, fn) — group array elements by key function
+    defineFunc(env, "groupBy", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("groupBy(arr, fn)");
+        auto result = Value::makeObject();
+        for (auto& item : args[0]->arrayValue) {
+            std::string key = rt->callFunction(args[1], {item}, rt->globalEnv())->toString();
+            if (result->objectValue.find(key) == result->objectValue.end()) result->objectValue[key] = Value::makeArray();
+            result->objectValue[key]->arrayValue.push_back(item);
+        }
+        return result;
+    });
+
+    // 16. partition(arr, fn) — split into [matches, non-matches]
+    defineFunc(env, "partition", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("partition(arr, fn)");
+        auto yes = Value::makeArray(), no = Value::makeArray();
+        for (auto& item : args[0]->arrayValue) {
+            if (rt->callFunction(args[1], {item}, rt->globalEnv())->toBool()) yes->arrayValue.push_back(item);
+            else no->arrayValue.push_back(item);
+        }
+        auto result = Value::makeArray();
+        result->arrayValue.push_back(yes);
+        result->arrayValue.push_back(no);
+        return result;
+    });
+
+    // 17. take(arr, n) — take first n elements
+    defineFunc(env, "take", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("take(arr, n)");
+        int n = args[1]->toInt();
+        auto result = Value::makeArray();
+        for (int i = 0; i < n && i < (int)args[0]->arrayValue.size(); i++) result->arrayValue.push_back(args[0]->arrayValue[i]);
+        return result;
+    });
+
+    // 18. drop(arr, n) — drop first n elements
+    defineFunc(env, "drop", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("drop(arr, n)");
+        int n = args[1]->toInt();
+        auto result = Value::makeArray();
+        for (int i = n; i < (int)args[0]->arrayValue.size(); i++) result->arrayValue.push_back(args[0]->arrayValue[i]);
+        return result;
+    });
+
+    // 19. find(arr, fn) — find first matching element
+    defineFunc(env, "find", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("find(arr, fn)");
+        for (auto& item : args[0]->arrayValue) {
+            if (rt->callFunction(args[1], {item}, rt->globalEnv())->toBool()) return item;
+        }
+        return Value::makeNull();
+    });
+
+    // 20. findIndex(arr, fn) — find index of first match
+    defineFunc(env, "findIndex", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("findIndex(arr, fn)");
+        for (size_t i = 0; i < args[0]->arrayValue.size(); i++) {
+            if (rt->callFunction(args[1], {args[0]->arrayValue[i]}, rt->globalEnv())->toBool()) return Value::makeInt((int)i);
+        }
+        return Value::makeInt(-1);
+    });
+
+    // 21. first(arr) — get first element
+    defineFunc(env, "first", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty() || args[0]->arrayValue.empty()) return Value::makeNull();
+        return args[0]->arrayValue.front();
+    });
+
+    // 22. last(arr) — get last element
+    defineFunc(env, "last", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty() || args[0]->arrayValue.empty()) return Value::makeNull();
+        return args[0]->arrayValue.back();
+    });
+
+    // 23. compact(arr) — remove null/none/false values
+    defineFunc(env, "compact", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeArray();
+        auto result = Value::makeArray();
+        for (auto& item : args[0]->arrayValue) {
+            if (item && item->type != ValueType::NONE && item->type != ValueType::NULL_VALUE && item->toBool()) {
+                result->arrayValue.push_back(item);
+            }
+        }
+        return result;
+    });
+
+    // 24. unique(arr) — remove duplicates
+    defineFunc(env, "unique", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeArray();
+        auto result = Value::makeArray();
+        std::unordered_set<std::string> seen;
+        for (auto& item : args[0]->arrayValue) {
+            std::string key = item->toString();
+            if (seen.insert(key).second) result->arrayValue.push_back(item);
+        }
+        return result;
+    });
+
+    // 25. intersection(arr1, arr2) — common elements
+    defineFunc(env, "intersection", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("intersection(arr1, arr2)");
+        std::unordered_set<std::string> set2;
+        for (auto& item : args[1]->arrayValue) set2.insert(item->toString());
+        auto result = Value::makeArray();
+        for (auto& item : args[0]->arrayValue) {
+            if (set2.count(item->toString())) result->arrayValue.push_back(item);
+        }
+        return result;
+    });
+
+    // 26. difference(arr1, arr2) — elements in arr1 but not arr2
+    defineFunc(env, "difference", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("difference(arr1, arr2)");
+        std::unordered_set<std::string> set2;
+        for (auto& item : args[1]->arrayValue) set2.insert(item->toString());
+        auto result = Value::makeArray();
+        for (auto& item : args[0]->arrayValue) {
+            if (!set2.count(item->toString())) result->arrayValue.push_back(item);
+        }
+        return result;
+    });
+
+    // 27. sortBy(arr, fn) — sort by comparison function
+    defineFunc(env, "sortBy", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("sortBy(arr, fn)");
+        auto result = Value::makeArray();
+        result->arrayValue = args[0]->arrayValue;
+        std::sort(result->arrayValue.begin(), result->arrayValue.end(),
+            [&](ValuePtr a, ValuePtr b) {
+                return rt->callFunction(args[1], {a, b}, rt->globalEnv())->toNumber() < 0;
+            });
+        return result;
+    });
+
+    // 28. reversed(arr) — reverse copy of array
+    defineFunc(env, "reversed", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeArray();
+        auto result = Value::makeArray();
+        result->arrayValue = args[0]->arrayValue;
+        std::reverse(result->arrayValue.begin(), result->arrayValue.end());
+        return result;
+    });
+
+    // 29. pluck(arrOfObjects, key) — extract key from each object
+    defineFunc(env, "pluck", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("pluck(arr, key)");
+        std::string key = args[1]->toString();
+        auto result = Value::makeArray();
+        for (auto& item : args[0]->arrayValue) {
+            if (item->type == ValueType::OBJECT && item->objectValue.count(key)) result->arrayValue.push_back(item->objectValue[key]);
+            else result->arrayValue.push_back(Value::makeNull());
+        }
+        return result;
+    });
+
+    // 30. pick(obj, ...keys) — create object with only specified keys
+    defineFunc(env, "pick", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeObject();
+        auto result = Value::makeObject();
+        for (size_t i = 1; i < args.size(); i++) {
+            std::string key = args[i]->toString();
+            if (args[0]->objectValue.count(key)) result->objectValue[key] = args[0]->objectValue[key];
+        }
+        return result;
+    });
+
+    // 31. omit(obj, ...keys) — create object without specified keys
+    defineFunc(env, "omit", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeObject();
+        std::unordered_set<std::string> exclude;
+        for (size_t i = 1; i < args.size(); i++) exclude.insert(args[i]->toString());
+        auto result = Value::makeObject();
+        for (auto& [k, v] : args[0]->objectValue) {
+            if (!exclude.count(k)) result->objectValue[k] = v;
+        }
+        return result;
+    });
+
+    // 32. defaults(obj, defaults) — fill missing keys from defaults
+    defineFunc(env, "defaults", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("defaults(obj, defaults)");
+        auto result = Value::makeObject();
+        result->objectValue = args[0]->objectValue;
+        for (auto& [k, v] : args[1]->objectValue) {
+            if (!result->objectValue.count(k)) result->objectValue[k] = v;
+        }
+        return result;
+    });
+
+    // 33. merge(...objects) — merge multiple objects
+    defineFunc(env, "merge", [](std::vector<ValuePtr> args) -> ValuePtr {
+        auto result = Value::makeObject();
+        for (auto& arg : args) {
+            if (arg->type == ValueType::OBJECT) {
+                for (auto& [k, v] : arg->objectValue) result->objectValue[k] = v;
+            }
+        }
+        return result;
+    });
+
+    // 34. deepClone(val) — deep copy a value
+    std::function<ValuePtr(ValuePtr)> deepCloneFn;
+    deepCloneFn = [&deepCloneFn](ValuePtr val) -> ValuePtr {
+        if (!val) return Value::makeNull();
+        if (val->type == ValueType::ARRAY) {
+            auto result = Value::makeArray();
+            for (auto& item : val->arrayValue) result->arrayValue.push_back(deepCloneFn(item));
+            return result;
+        }
+        if (val->type == ValueType::OBJECT) {
+            auto result = Value::makeObject();
+            for (auto& [k, v] : val->objectValue) result->objectValue[k] = deepCloneFn(v);
+            return result;
+        }
+        if (val->type == ValueType::HASHMAP) {
+            auto result = std::make_shared<Value>();
+            result->type = ValueType::HASHMAP;
+            for (auto& [k, v] : val->objectValue) result->objectValue[k] = deepCloneFn(v);
+            return result;
+        }
+        return val; // primitives are immutable
+    };
+    defineFunc(env, "deepClone", [deepCloneFn](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        return deepCloneFn(args[0]);
+    });
+
+    // 35. freeze(obj) — make object immutable (shallow: mark as frozen)
+    defineFunc(env, "freeze", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        args[0]->frozen = true;
+        return args[0];
+    });
+
+    // 36. isFrozen(obj)
+    defineFunc(env, "isFrozen", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeBool(false);
+        return Value::makeBool(args[0]->frozen);
+    });
+
+    // 37. memoize(fn) — cache results
+    defineFunc(env, "memoize", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("memoize(fn)");
+        auto fn = args[0];
+        auto cache = std::make_shared<std::unordered_map<std::string, ValuePtr>>();
+        return Value::makeNativeFunction("memoized", [fn, cache, rt](std::vector<ValuePtr> callArgs) -> ValuePtr {
+            std::string key;
+            for (auto& a : callArgs) key += a->toString() + ",";
+            auto it = cache->find(key);
+            if (it != cache->end()) return it->second;
+            auto result = rt->callFunction(fn, callArgs, rt->globalEnv());
+            (*cache)[key] = result;
+            return result;
+        });
+    });
+
+    // 38. once(fn) — call fn only once, return cached result after
+    defineFunc(env, "once", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("once(fn)");
+        auto fn = args[0];
+        auto called = std::make_shared<bool>(false);
+        auto result = std::make_shared<ValuePtr>(Value::makeNull());
+        return Value::makeNativeFunction("once", [fn, called, result, rt](std::vector<ValuePtr> callArgs) -> ValuePtr {
+            if (!*called) { *result = rt->callFunction(fn, callArgs, rt->globalEnv()); *called = true; }
+            return *result;
+        });
+    });
+
+    // 39. curry(fn, arity) — curry a function
+    defineFunc(env, "curry", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("curry(fn, arity)");
+        auto fn = args[0];
+        int arity = args[1]->toInt();
+        auto collected = std::make_shared<std::vector<ValuePtr>>();
+        std::function<ValuePtr(std::vector<ValuePtr>)> curried;
+        curried = [fn, arity, collected, rt, &curried](std::vector<ValuePtr> callArgs) -> ValuePtr {
+            auto newCollected = std::make_shared<std::vector<ValuePtr>>(*collected);
+            for (auto& a : callArgs) newCollected->push_back(a);
+            if ((int)newCollected->size() >= arity) return rt->callFunction(fn, *newCollected, rt->globalEnv());
+            auto nc = newCollected;
+            return Value::makeNativeFunction("curried", [fn, arity, nc, rt](std::vector<ValuePtr> moreArgs) -> ValuePtr {
+                auto all = *nc;
+                for (auto& a : moreArgs) all.push_back(a);
+                if ((int)all.size() >= arity) return rt->callFunction(fn, all, rt->globalEnv());
+                auto nc2 = std::make_shared<std::vector<ValuePtr>>(all);
+                return Value::makeNativeFunction("curried", [fn, arity, nc2, rt](std::vector<ValuePtr> moreArgs2) -> ValuePtr {
+                    auto all2 = *nc2;
+                    for (auto& a : moreArgs2) all2.push_back(a);
+                    return rt->callFunction(fn, all2, rt->globalEnv());
+                });
+            });
+        };
+        return Value::makeNativeFunction("curried", curried);
+    });
+
+    // 40. partial(fn, ...args) — partially apply arguments
+    defineFunc(env, "partial", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("partial(fn, ...args)");
+        auto fn = args[0];
+        std::vector<ValuePtr> bound(args.begin() + 1, args.end());
+        return Value::makeNativeFunction("partial", [fn, bound, rt](std::vector<ValuePtr> callArgs) -> ValuePtr {
+            std::vector<ValuePtr> all = bound;
+            for (auto& a : callArgs) all.push_back(a);
+            return rt->callFunction(fn, all, rt->globalEnv());
+        });
+    });
+
+    // 41. tap(val, fn) — call fn(val) then return val (for chaining)
+    defineFunc(env, "tap", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("tap(val, fn)");
+        rt->callFunction(args[1], {args[0]}, rt->globalEnv());
+        return args[0];
+    });
+
+    // 42. identity(val) — returns the value unchanged
+    defineFunc(env, "identity", [](std::vector<ValuePtr> args) -> ValuePtr {
+        return args.empty() ? Value::makeNull() : args[0];
+    });
+
+    // 43. constant(val) — returns fn that always returns val
+    defineFunc(env, "constant", [](std::vector<ValuePtr> args) -> ValuePtr {
+        auto val = args.empty() ? Value::makeNull() : args[0];
+        return Value::makeNativeFunction("constant", [val](std::vector<ValuePtr>) -> ValuePtr { return val; });
+    });
+
+    // 44. noop() — does nothing, returns null
+    defineFunc(env, "noop", [](std::vector<ValuePtr>) -> ValuePtr { return Value::makeNull(); });
+
+    // 45. times(n, fn) — call fn n times, return results array
+    defineFunc(env, "times", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("times(n, fn)");
+        int n = args[0]->toInt();
+        auto result = Value::makeArray();
+        for (int i = 0; i < n; i++) {
+            result->arrayValue.push_back(rt->callFunction(args[1], {Value::makeInt(i)}, rt->globalEnv()));
+        }
+        return result;
+    });
+
+    // 46. attempt(fn) — try calling fn, return {value, error}
+    defineFunc(env, "attempt", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("attempt(fn)");
+        auto result = Value::makeObject();
+        try {
+            result->objectValue["value"] = rt->callFunction(args[0], {}, rt->globalEnv());
+            result->objectValue["error"] = Value::makeNull();
+        } catch (const std::exception& e) {
+            result->objectValue["value"] = Value::makeNull();
+            result->objectValue["error"] = Value::makeString(e.what());
+        }
+        return result;
+    });
+
+    // 47. pipe(val, ...fns) — pipe value through functions
+    defineFunc(env, "pipe", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        auto val = args[0];
+        for (size_t i = 1; i < args.size(); i++) {
+            val = rt->callFunction(args[i], {val}, rt->globalEnv());
+        }
+        return val;
+    });
+
+    // 48. clamp(val, min, max) — clamp number between bounds
+    defineFunc(env, "clamp", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 3) throw std::runtime_error("clamp(val, min, max)");
+        double val = args[0]->toNumber();
+        double lo = args[1]->toNumber();
+        double hi = args[2]->toNumber();
+        if (val < lo) val = lo;
+        if (val > hi) val = hi;
+        return Value::makeFloat(val);
+    });
+
+    // 49. lerp(a, b, t) — linear interpolation
+    defineFunc(env, "lerp", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 3) throw std::runtime_error("lerp(a, b, t)");
+        double a = args[0]->toNumber(), b = args[1]->toNumber(), t = args[2]->toNumber();
+        return Value::makeFloat(a + (b - a) * t);
+    });
+
+    // 50. debounce(fn, delayMs) — returns debounced function
+    defineFunc(env, "debounce", [rt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("debounce(fn, delayMs)");
+        auto fn = args[0];
+        int delayMs = args[1]->toInt();
+        auto lastCall = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now() - std::chrono::hours(1));
+        return Value::makeNativeFunction("debounced", [fn, delayMs, lastCall, rt](std::vector<ValuePtr> callArgs) -> ValuePtr {
+            auto now = std::chrono::steady_clock::now();
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - *lastCall).count();
+            if (elapsed >= delayMs) {
+                *lastCall = now;
+                return rt->callFunction(fn, callArgs, rt->globalEnv());
+            }
+            return Value::makeNull();
         });
     });
 }

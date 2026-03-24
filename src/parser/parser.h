@@ -74,6 +74,7 @@ private:
     ASTNodePtr parseAssignment();
     ASTNodePtr parseTernary();
     ASTNodePtr parseNullCoalesce();
+    ASTNodePtr parsePipe();
     ASTNodePtr parseOr();
     ASTNodePtr parseAnd();
     ASTNodePtr parseBitwiseOr();

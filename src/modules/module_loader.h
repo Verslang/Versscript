@@ -56,6 +56,10 @@ private:
     void registerCodeModule(std::shared_ptr<Environment> env);
     void registerNetModule(std::shared_ptr<Environment> env);
     void registerObfuscateModule(std::shared_ptr<Environment> env);
+    void registerMediaModule(std::shared_ptr<Environment> env);
+    void registerGuiModule(std::shared_ptr<Environment> env);
+    void registerIsoModule(std::shared_ptr<Environment> env);
+    void registerInputModule(std::shared_ptr<Environment> env);
     
     // Extended modules (250+)
     void registerExtendedModules(std::shared_ptr<Environment> env);

@@ -519,6 +519,12 @@ ValuePtr Runtime::eval(ASTNodePtr node, std::shared_ptr<Environment> env) {
         case NodeType::NULL_COALESCE_EXPR:
             return evalNullCoalesce(node, env);
         
+        case NodeType::PIPE_EXPR:
+            return evalPipeExpr(node, env);
+        
+        case NodeType::OPTIONAL_MEMBER_EXPR:
+            return evalOptionalMemberExpr(node, env);
+        
         case NodeType::NUMBER_LITERAL: {
             double val = node->numberValue;
             if (val == std::floor(val) && std::abs(val) < 1e15) {
@@ -780,8 +786,9 @@ ValuePtr Runtime::evalSwitch(ASTNodePtr node, std::shared_ptr<Environment> env) 
 }
 
 ValuePtr Runtime::evalTryCatch(ASTNodePtr node, std::shared_ptr<Environment> env) {
+    ValuePtr result = Value::makeNone();
     try {
-        return eval(node->body, env);
+        result = eval(node->body, env);
     } catch (const std::exception& e) {
         // Notify debugger of caught exception
         if (debugger_ && debugger_->isActive()) {
@@ -798,7 +805,7 @@ ValuePtr Runtime::evalTryCatch(ASTNodePtr node, std::shared_ptr<Environment> env
     if (node->finallyBlock) {
         eval(node->finallyBlock, env);
     }
-    return Value::makeNone();
+    return result;
 }
 
 ValuePtr Runtime::evalFuncDecl(ASTNodePtr node, std::shared_ptr<Environment> env) {
@@ -893,15 +900,30 @@ ValuePtr Runtime::evalNewExpr(ASTNodePtr node, std::shared_ptr<Environment> env)
 }
 
 ValuePtr Runtime::evalCallExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
-    // Evaluate arguments
+    // Evaluate arguments, handling spread
     std::vector<ValuePtr> args;
     for (auto& arg : node->arguments) {
-        args.push_back(eval(arg, env));
+        if (arg->type == NodeType::SPREAD_EXPR) {
+            ValuePtr spreadVal = eval(arg->left, env);
+            if (spreadVal->type == ValueType::ARRAY) {
+                for (auto& elem : spreadVal->arrayValue) {
+                    args.push_back(elem);
+                }
+            } else {
+                throw std::runtime_error("Spread operator requires an array value");
+            }
+        } else {
+            args.push_back(eval(arg, env));
+        }
     }
     
     // Handle method calls: obj.method(args)
-    if (node->left->type == NodeType::MEMBER_EXPR) {
+    if (node->left->type == NodeType::MEMBER_EXPR || node->left->type == NodeType::OPTIONAL_MEMBER_EXPR) {
         ValuePtr obj = eval(node->left->object, env);
+        if (node->left->type == NodeType::OPTIONAL_MEMBER_EXPR && 
+            (obj->type == ValueType::NULL_VALUE || obj->type == ValueType::NONE)) {
+            return Value::makeNull();
+        }
         std::string methodName = node->left->memberName;
         return callMethod(obj, methodName, args, env);
     }
@@ -1040,8 +1062,32 @@ ValuePtr Runtime::evalBinaryExpr(ASTNodePtr node, std::shared_ptr<Environment> e
     }
     
     // Comparison
-    if (node->op == "==") return Value::makeBool(left->toString() == right->toString());
-    if (node->op == "!=") return Value::makeBool(left->toString() != right->toString());
+    if (node->op == "==" || node->op == "!=") {
+        bool equal;
+        if (left->type == right->type) {
+            switch (left->type) {
+                case ValueType::INTEGER: equal = left->intValue == right->intValue; break;
+                case ValueType::FLOAT: equal = left->floatValue == right->floatValue; break;
+                case ValueType::BOOLEAN: equal = left->boolValue == right->boolValue; break;
+                case ValueType::NULL_VALUE:
+                case ValueType::NONE: equal = true; break;
+                default: {
+                    std::string ls = left->toString();
+                    std::string rs = right->toString();
+                    equal = (ls == rs);
+                    break;
+                }
+            }
+        } else if ((left->type == ValueType::INTEGER || left->type == ValueType::FLOAT) &&
+                   (right->type == ValueType::INTEGER || right->type == ValueType::FLOAT)) {
+            equal = left->toNumber() == right->toNumber();
+        } else {
+            std::string ls = left->toString();
+            std::string rs = right->toString();
+            equal = (ls == rs);
+        }
+        return Value::makeBool(node->op == "==" ? equal : !equal);
+    }
     if (node->op == "<") return Value::makeBool(left->toNumber() < right->toNumber());
     if (node->op == ">") return Value::makeBool(left->toNumber() > right->toNumber());
     if (node->op == "<=") return Value::makeBool(left->toNumber() <= right->toNumber());
@@ -1371,7 +1417,18 @@ ValuePtr Runtime::evalObjectLiteral(ASTNodePtr node, std::shared_ptr<Environment
 ValuePtr Runtime::evalArrayLiteral(ASTNodePtr node, std::shared_ptr<Environment> env) {
     auto arr = Value::makeArray();
     for (auto& child : node->children) {
-        arr->arrayValue.push_back(eval(child, env));
+        if (child->type == NodeType::SPREAD_EXPR) {
+            ValuePtr spreadVal = eval(child->left, env);
+            if (spreadVal->type == ValueType::ARRAY) {
+                for (auto& elem : spreadVal->arrayValue) {
+                    arr->arrayValue.push_back(elem);
+                }
+            } else {
+                throw std::runtime_error("Spread operator requires an array value");
+            }
+        } else {
+            arr->arrayValue.push_back(eval(child, env));
+        }
     }
     return arr;
 }
@@ -1395,11 +1452,47 @@ ValuePtr Runtime::evalNullCoalesce(ASTNodePtr node, std::shared_ptr<Environment>
     return eval(node->right, env);
 }
 
+ValuePtr Runtime::evalPipeExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+    ValuePtr left = eval(node->left, env);
+    ValuePtr right = eval(node->right, env);
+    return callFunction(right, {left}, env);
+}
+
+ValuePtr Runtime::evalOptionalMemberExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+    ValuePtr obj = eval(node->object, env);
+    if (obj->type == ValueType::NULL_VALUE || obj->type == ValueType::NONE) {
+        return Value::makeNull();
+    }
+    // Delegate to normal member access logic
+    return evalMemberExpr(node, env);
+}
+
 ValuePtr Runtime::evalSettings(ASTNodePtr node, std::shared_ptr<Environment> env) {
     for (auto& [key, val] : node->settings) {
         settings_[key] = val;
+        // Handle inline permissions in settings block
+        if (key == "permissions" || key == "Permissions") {
+            std::istringstream iss(val);
+            std::string perm;
+            while (iss >> perm) {
+                if (perm != "allow" && perm != "deny") {
+                    permissions_.grant(perm);
+                }
+            }
+        }
+        // Handle allowed ports
+        if (key == "allowedports" || key == "allowedPorts" || key == "AllowedPorts") {
+            permissions_.setAllowedPorts(val);
+        }
+        // Handle module-specific settings (format: module.setting=value)
+        auto dot = key.find('.');
+        if (dot != std::string::npos) {
+            std::string mod = key.substr(0, dot);
+            std::string setting = key.substr(dot + 1);
+            permissions_.setModuleSetting(mod, setting, val);
+        }
     }
-    // Handle Permissions inside settings block
+    // Also apply global permissions from settings
     applyPermissionsFromSettings();
     return Value::makeNone();
 }
@@ -1412,13 +1505,24 @@ ValuePtr Runtime::evalPermissions(ASTNodePtr node, std::shared_ptr<Environment> 
     } else if (spec.find("*") != std::string::npos && spec.find("deny") != std::string::npos) {
         permissions_.denyAll();
     } else {
-        // Parse individual permissions: "file", "net", "file.read file.write", etc.
+        // Parse individual permissions with allow/deny support
+        // Supports: "allow file.read; deny net.raw; allow crypto"
+        // Also supports simple list: "file net crypto"
         std::istringstream iss(spec);
-        std::string perm;
-        while (iss >> perm) {
-            if (perm != "allow" && perm != "deny") {
-                permissions_.grant(perm);
+        std::string token;
+        std::string action = "allow"; // default action
+        while (iss >> token) {
+            // Trim semicolons
+            while (!token.empty() && token.back() == ';') token.pop_back();
+            if (token.empty()) continue;
+            if (token == "allow") { action = "allow"; continue; }
+            if (token == "deny") { action = "deny"; continue; }
+            if (action == "deny") {
+                permissions_.revoke(token);
+            } else {
+                permissions_.grant(token);
             }
+            action = "allow"; // reset to default after each permission
         }
     }
     return Value::makeNone();

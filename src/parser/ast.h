@@ -45,11 +45,14 @@ enum class NodeType {
     UNARY_EXPR,
     CALL_EXPR,
     MEMBER_EXPR,
+    OPTIONAL_MEMBER_EXPR,
     INDEX_EXPR,
     NEW_EXPR,
     THIS_EXPR,
     TERNARY_EXPR,
     NULL_COALESCE_EXPR,
+    PIPE_EXPR,
+    SPREAD_EXPR,
     
     // Literals
     NUMBER_LITERAL,

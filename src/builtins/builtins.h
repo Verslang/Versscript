@@ -33,6 +33,7 @@ private:
     static void registerEncoding(std::shared_ptr<Environment> env, Runtime* rt);
     static void registerAsync(std::shared_ptr<Environment> env, Runtime* rt);
     static void registerModuleSystem(std::shared_ptr<Environment> env, Runtime* rt);
+    static void registerUtility(std::shared_ptr<Environment> env, Runtime* rt);
 
     static void defineFunc(std::shared_ptr<Environment> env, const std::string& name, NativeFunction fn);
     static void defineNamespace(std::shared_ptr<Environment> env, const std::string& ns,

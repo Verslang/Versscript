@@ -1,15 +1,19 @@
 // ================================================================
 // Convert Module — Main Entry Point
 // File format conversion: video, image, audio, document
-// Powered by FFmpeg for media conversions
+// Uses native Windows Media Foundation for media transcoding (no FFmpeg needed)
+// Falls back to FFmpeg for operations MF doesn't support
 // ================================================================
 
 <settings: commentMode=javascript>
 
+import module:media
+
 /// @module mediaconvert
 /// File format conversion module for Versscript.
-/// Supports video (HEVC→MOV/MP4, etc), image, audio, and document conversions.
-/// Requires FFmpeg/FFprobe installed for media operations.
+/// Primary: Native Windows Media Foundation for video/audio transcoding.
+/// Fallback: FFmpeg/FFprobe for advanced operations.
+/// Pure Versscript for document conversions.
 
 // ============================================================
 // Module Metadata (for VS Code extension autocomplete)
@@ -132,4 +136,52 @@ exports.hasFfmpeg = func() {
 /// Check if FFprobe is available on this system
 exports.hasFfprobe = func() {
     return _utils.hasTool("ffprobe")
+}
+
+// ============================================================
+// Native media functions (Windows Media Foundation)
+// ============================================================
+
+/// Probe media file info natively (no FFprobe needed)
+/// @param path string — Path to media file
+/// @returns object — {width, height, fps, duration, videoCodec, audioCodec, ...}
+exports.probe = func(path) {
+    return media.probe(path)
+}
+
+/// Transcode video/audio natively using Windows Media Foundation
+/// Supports HEVC→H.264, any MF-supported codec
+/// @param input string — Input file path
+/// @param output string — Output file path (.mp4)
+/// @param opts object? — {bitrate, width, height, audioBitrate}
+/// @returns object — {success, framesProcessed, outputSize, error}
+exports.transcode = func(input, output, opts) {
+    if (opts == null) { opts = {} }
+    return media.transcode(input, output, opts)
+}
+
+/// Container remux (MOV↔MP4) without re-encoding — instant, no quality loss
+/// @param input string — Input file path
+/// @param output string — Output file path
+/// @returns object — {success, outputSize}
+exports.remux = func(input, output) {
+    return media.remux(input, output)
+}
+
+/// Native image format conversion (BMP, PPM, TGA)
+/// @param input string — Input image path
+/// @param output string — Output image path
+/// @returns object — {success, width, height}
+exports.imageConvert = func(input, output) {
+    return media.imageConvert(input, output)
+}
+
+/// Native WAV audio conversion (sample rate, channels, bit depth)
+/// @param input string — Input WAV path
+/// @param output string — Output WAV path
+/// @param opts object? — {sampleRate, channels, bits}
+/// @returns object — {success, sampleRate, channels, bits}
+exports.wavConvert = func(input, output, opts) {
+    if (opts == null) { opts = {} }
+    return media.wavConvert(input, output, opts)
 }

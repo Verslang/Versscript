@@ -964,13 +964,93 @@ int main(int argc, char* argv[]) {
     }
     if (command == "build") {
         std::string inputFile;
+        bool projectMode = false;
+        bool singleBinary = false;
         for (int i = 2; i < argc; i++) {
             std::string arg = argv[i];
-            if (arg[0] != '-') { inputFile = arg; break; }
+            if (arg == "--project" || arg == "--all") projectMode = true;
+            else if (arg == "--single") singleBinary = true;
+            else if (arg[0] != '-') { inputFile = arg; break; }
         }
+        
+        if (projectMode) {
+            // Build all .vs files in the directory
+            std::string dir = inputFile.empty() ? "." : inputFile;
+            if (!std::filesystem::is_directory(dir)) {
+                std::cerr << "Error: Not a directory: " << dir << std::endl;
+                return 1;
+            }
+            
+            std::string outDir = outputFile.empty() ? "dist" : outputFile;
+            std::filesystem::create_directories(outDir);
+            
+            int built = 0, failed = 0;
+            std::vector<std::string> vsFiles;
+            for (auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+                if (entry.is_regular_file()) {
+                    auto ext = entry.path().extension().string();
+                    if (ext == ".vs" || ext == ".verss") {
+                        vsFiles.push_back(entry.path().string());
+                    }
+                }
+            }
+            
+            if (vsFiles.empty()) {
+                std::cerr << "Error: No .vs files found in " << dir << std::endl;
+                return 1;
+            }
+            
+            std::cout << Color::BWhite << "Building project: " << Color::Reset << vsFiles.size() << " files" << std::endl;
+            
+            if (singleBinary) {
+                // Combine all files into a single .vsbin bundle
+                std::string bundleSource;
+                for (auto& f : vsFiles) {
+                    std::ifstream in(f);
+                    std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    bundleSource += "// --- " + std::filesystem::path(f).filename().string() + " ---\n" + src + "\n";
+                }
+                std::string bundlePath = outDir + "/project.vsbin";
+                // Write as temp .vs then build
+                std::string tempVs = outDir + "/_bundle_temp.vs";
+                { std::ofstream tmp(tempVs); tmp << bundleSource; }
+                Compiler compiler;
+                compiler.setDebug(debugMode);
+                if (compiler.buildBinary(tempVs, bundlePath)) {
+                    built++;
+                    std::cout << Color::BGreen << "\xe2\x9c\x93" << Color::Reset << " Bundle: " << bundlePath << std::endl;
+                } else {
+                    failed++;
+                }
+                std::filesystem::remove(tempVs);
+            } else {
+                // Build each file separately
+                for (auto& f : vsFiles) {
+                    auto stem = std::filesystem::path(f).stem().string();
+                    std::string out = outDir + "/" + stem + ".vsbin";
+                    Compiler compiler;
+                    compiler.setDebug(debugMode);
+                    if (compiler.buildBinary(f, out)) {
+                        built++;
+                    } else {
+                        failed++;
+                        for (auto& err : compiler.errors()) {
+                            std::cerr << "  " << Color::BRed << "Error" << Color::Reset << " (" << f << "): " << err << std::endl;
+                        }
+                    }
+                }
+            }
+            
+            std::cout << std::endl << Color::BGreen << built << " built" << Color::Reset;
+            if (failed > 0) std::cout << ", " << Color::BRed << failed << " failed" << Color::Reset;
+            std::cout << " -> " << Color::Cyan << outDir << Color::Reset << std::endl;
+            return failed > 0 ? 1 : 0;
+        }
+        
         if (inputFile.empty()) {
             std::cerr << "Error: No input file specified" << std::endl;
             std::cerr << "Usage: verss build <file.vs> [-o output.vsbin]" << std::endl;
+            std::cerr << "       verss build --project [dir] [-o outdir] [--single]" << std::endl;
             return 1;
         }
         Compiler compiler;
