@@ -14,6 +14,7 @@
 #include <map>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <algorithm>
 
 #ifdef _WIN32
