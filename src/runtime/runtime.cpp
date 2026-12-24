@@ -39,6 +39,23 @@ Runtime::Runtime() {
     registerBuiltins();
     registerModuleBuiltins();
     registerDebugBuiltins();
+    // ARGV: script arguments (`verss file.vs -- a b`, or `verss module x a b`)
+    {
+        auto argvArr = Value::makeArray();
+        if (const char* raw = std::getenv("VERS_ARGS")) {
+            std::string all = raw;
+            if (!all.empty()) {
+                size_t st = 0;
+                while (true) {
+                    size_t e = all.find('\x1F', st);
+                    argvArr->arrayValue.push_back(Value::makeString(all.substr(st, e == std::string::npos ? std::string::npos : e - st)));
+                    if (e == std::string::npos) break;
+                    st = e + 1;
+                }
+            }
+        }
+        globalEnv_->define("ARGV", argvArr);
+    }
 }
 
 Runtime::~Runtime() {
@@ -384,6 +401,7 @@ void Runtime::loadEnvFile(const std::string& path) {
     });
     
     globalEnv_->define("env", envObj);
+
 }
 
 void Runtime::loadProjectConfig(const std::string& path) {
@@ -1257,13 +1275,57 @@ ValuePtr Runtime::evalImport(const ASTNodePtr& node, const std::shared_ptr<Envir
             path = dir.empty() ? path : dir + "/" + path;
         }
         
-        Runtime importRuntime;
-        importRuntime.executeFile(path);
-        
-        // Copy globals from imported runtime
-        auto names = importRuntime.globalEnv()->getNames();
-        for (const auto& name : names) {
-            ValuePtr val = importRuntime.globalEnv()->get(name);
+        // Run the file once, in this runtime, in its own scope whose parent is
+        // the global scope (so it sees the same builtins), then copy what it
+        // defined into the importer. (It used to run in a temporary Runtime
+        // whose builtins were copied over and then destroyed with it, which
+        // crashed later calls such as indexOf/push/sort from imported code.)
+        std::error_code ec;
+        std::string key = std::filesystem::weakly_canonical(path, ec).string();
+        if (ec) key = path;
+        auto cached = fileModules_.find(key);
+        std::shared_ptr<Environment> moduleEnv;
+        if (cached != fileModules_.end()) {
+            moduleEnv = cached->second;
+            if (!moduleEnv) throw std::runtime_error("Circular import of " + path);
+        } else {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) throw std::runtime_error("Cannot open imported file: " + path);
+            std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            // comment style comes from the imported file's own settings
+            std::string commentMode = "auto";
+            auto st = source.find("<settings");
+            if (st != std::string::npos) {
+                auto en = source.find('>', st);
+                std::string block = source.substr(st, en == std::string::npos ? std::string::npos : en - st);
+                std::string low = block;
+                std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+                auto cm = low.find("commentmode");
+                if (cm != std::string::npos) {
+                    auto sep = block.find_first_of("=:", cm + 11);
+                    if (sep != std::string::npos) {
+                        auto vs = block.find_first_not_of(" ", sep + 1);
+                        auto ve = block.find_first_of(",> \t\r\n\x1F", vs);
+                        if (vs != std::string::npos) commentMode = block.substr(vs, ve == std::string::npos ? std::string::npos : ve - vs);
+                    }
+                }
+            }
+            Lexer lexer(source, path);
+            lexer.setCommentMode(commentMode);
+            auto tokens = lexer.tokenize();
+            Parser parser(tokens, path);
+            auto ast = parser.parse();
+            fileModules_[key] = nullptr;                    // marks "loading" for cycle detection
+            moduleEnv = globalEnv_->createChild();
+            for (auto& stmt : ast->children) {
+                if (stmt && stmt->type == NodeType::SETTINGS_DECLARATION) continue;   // importer's settings win
+                eval(stmt, moduleEnv);
+                if (t_ctrl != Ctrl::None) { t_ctrl = Ctrl::None; t_ret.reset(); }
+            }
+            fileModules_[key] = moduleEnv;
+        }
+        for (const auto& name : moduleEnv->getNames()) {
+            ValuePtr val = moduleEnv->get(name);
             if (val) env->define(name, val);
         }
     } else {

@@ -18,6 +18,7 @@
 #define NOMINMAX
 #include <windows.h>
 #endif
+#include "runtime/vmodules.h"
 
 using namespace versscript;
 
@@ -103,6 +104,10 @@ void printHelp() {
     std::cout << "  " << Color::BCyan << "verss check" << Color::Reset << " <file.vs>         Check syntax without running" << std::endl;
     std::cout << "  " << Color::BCyan << "verss fmt" << Color::Reset << " <file.vs>           Format a Versscript file" << std::endl;
     std::cout << "  " << Color::BCyan << "verss test" << Color::Reset << " [dir]             Run smoke tests (expect-output: / expect-exit: comments)" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss module" << Color::Reset << " <a:name> [..]   Run an installed module's main (e.g. verss module docs:verss)" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss module list" << Color::Reset << "           List installed modules" << std::endl;
+    std::cout << "  " << Color::BCyan << "vtile" << Color::Reset << " <file.vtile>            Run a mixed Versscript + Verslang file" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss file.vs -- a b" << Color::Reset << "        Pass arguments to the script (ARGV)" << std::endl;
     std::cout << "  " << Color::BCyan << "verss version" << Color::Reset << "                 Show version" << std::endl;
     std::cout << "  " << Color::BCyan << "verss help" << Color::Reset << "                    Show this help" << std::endl;
     std::cout << std::endl;
@@ -992,22 +997,64 @@ static int runVtile(const std::string& path, bool devMode, bool debugMode,
         i = j;
     }
 
+    // Generated files go to a per-user cache (the .vtile may sit in a read-only
+    // install folder). Relative imports are rewritten to absolute paths so they
+    // still resolve against the .vtile's own folder.
+    fs::path abs = fs::absolute(path);
+    fs::path home = fs::path(abs).parent_path();
+    std::string cacheBase;
+    if (const char* la = std::getenv("LOCALAPPDATA")) cacheBase = la; else cacheBase = fs::temp_directory_path().string();
+    fs::path cache = fs::path(cacheBase) / "Versscript" / "vtile-cache" /
+                     (abs.stem().string() + "_" + std::to_string(std::hash<std::string>{}(abs.string()) & 0xFFFFFF));
+    std::error_code mkec; fs::create_directories(cache, mkec);
+    auto absolutizeImports = [&](std::vector<std::string>& v) {
+        for (auto& l : v) {
+            size_t a = l.find_first_not_of(" \t");
+            if (a == std::string::npos) continue;
+            bool imp = l.compare(a, 7, "import ") == 0;
+            bool dimp = l.compare(a, 17, "directive import ") == 0;
+            if (!imp && !dimp) continue;
+            size_t q1 = l.find('"', a), q2 = q1 == std::string::npos ? q1 : l.find('"', q1 + 1);
+            if (q2 == std::string::npos) continue;
+            std::string target = l.substr(q1 + 1, q2 - q1 - 1);
+            if (target.rfind("std/", 0) == 0 || fs::path(target).is_absolute()) continue;
+            if (!fs::exists(home / target)) continue;
+            std::string full = (home / target).lexically_normal().string();
+            std::replace(full.begin(), full.end(), '\\', '/');
+            l = l.substr(0, q1 + 1) + full + l.substr(q2);
+        }
+    };
+    absolutizeImports(vl);
+    absolutizeImports(vs);
+
     int rc = 0;
     if (vlBlocks > 0) {
-        fs::path src = fs::temp_directory_path() / ("vtile_" + fs::path(path).stem().string() + ".vlang");
+        fs::path src = cache / (abs.stem().string() + ".vlang");
         { std::ofstream o(src, std::ios::binary); for (auto& l : vl) o << l << "\n"; }
-        fs::path dll = fs::path(path).string() + ".dll";
-        std::string cmd = "verslang \"" + src.string() + "\" --format dll -o \"" + dll.string() + "\"";
-        std::cout.flush();
-        std::cerr << "\033[36m[vtile]\033[0m compiling " << vlBlocks << " verslang block(s) -> " << dll.filename().string() << std::endl;
-        int crc = std::system(("\"" + cmd + "\"").c_str());
-        if (crc != 0) {
-            std::cerr << "\033[1;31m[vtile]\033[0m verslang blocks failed to compile (line numbers refer to " << path << ")" << std::endl;
-            rc = 1;
+        fs::path dll = cache / (abs.stem().string() + ".dll");
+        std::error_code tec;
+        bool fresh = fs::exists(dll, tec) && fs::last_write_time(dll, tec) >= fs::last_write_time(abs, tec);
+        fs::path compiler = vmod::findTool("verslang");
+        if (!fresh || std::getenv("VTILE_REBUILD")) {
+            if (compiler.empty()) {
+                std::cerr << "\033[1;31m[vtile]\033[0m verslang not found (install Verslang or add it to PATH)" << std::endl;
+                return 1;
+            }
+            std::string cmd = vmod::quoteArg(compiler.string()) + " " + vmod::quoteArg(src.string()) +
+                              " --format dll -o " + vmod::quoteArg(dll.string());
+            std::cout.flush();
+            std::cerr << "\033[36m[vtile]\033[0m compiling " << vlBlocks << " verslang block(s) -> " << dll.string() << std::endl;
+            int crc = vmod::system(cmd);
+            if (crc != 0) {
+                std::cerr << "\033[1;31m[vtile]\033[0m verslang blocks failed to compile (line numbers refer to " << path << ")" << std::endl;
+                rc = 1;
+            }
         }
+        vmod::setEnv("VTILE_DLL", dll.string());     // scripts: cpp.load(env.get("VTILE_DLL"))
     }
+    vmod::setEnv("VTILE_DIR", home.string());
     if (vsBlocks > 0) {
-        fs::path src = fs::temp_directory_path() / ("vtile_" + fs::path(path).stem().string() + ".vs");
+        fs::path src = cache / (abs.stem().string() + ".vs");
         {
             std::ofstream o(src, std::ios::binary);
             for (auto& l : vs) o << l << "\n";
@@ -1035,6 +1082,40 @@ int main(int argc, char* argv[]) {
     }
     
     std::string command = argv[1];
+    std::string self = std::filesystem::path(argv[0]).stem().string();
+    std::transform(self.begin(), self.end(), self.begin(), ::tolower);
+
+    // `verss file.vs -- a b c`: everything after -- is passed to the script as ARGV
+    for (int i = 2; i < argc; i++) {
+        if (std::string(argv[i]) == "--") {
+            std::string joined;
+            for (int k = i + 1; k < argc; k++) { if (k > i + 1) joined += '\x1F'; joined += argv[k]; }
+            vmod::setEnv("VERS_ARGS", joined);
+            argc = i;
+            break;
+        }
+    }
+
+    if (command == "module" || command == "modules") {
+        std::vector<std::string> rest(argv + 2, argv + argc);
+        if (command == "modules") rest.insert(rest.begin(), "list");
+        std::vector<std::pair<std::string, std::string>> none;
+        return vmod::command(rest, vmod::Kind::Script,
+            [&](const vmod::Module& m, const std::vector<std::string>&) -> int {
+                if (m.kind == vmod::Kind::Tile) return runVtile(m.entry.string(), false, false, none);
+                return runFile(m.entry.string(), false, false, none);
+            });
+    }
+    // Started as vtile.exe: `vtile x` runs x.vtile
+    if (self == "vtile" && command != "help" && command != "--help" && command != "-h" &&
+        command != "version" && command != "--version" && command != "-v" && command != "test") {
+        std::string f = command == "run" && argc > 2 ? argv[2] : command;
+        if (!std::filesystem::exists(f) && std::filesystem::exists(f + ".vtile")) f += ".vtile";
+        if (std::filesystem::path(f).extension() == ".vtile") {
+            std::vector<std::pair<std::string, std::string>> none;
+            return runVtile(f, false, false, none);
+        }
+    }
     bool devMode = false;
     bool debugMode = false;
     bool noWindow = false;

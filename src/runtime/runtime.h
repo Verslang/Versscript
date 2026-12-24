@@ -135,6 +135,7 @@ private:
     std::unordered_set<std::string> deletedFunctions_;
     std::unordered_map<std::string, ValuePtr> fileVars_; // :var file-persistent variables
     std::unordered_map<std::string, std::string> importedNames_; // name -> source module (for duplicate detection)
+    std::unordered_map<std::string, std::shared_ptr<Environment>> fileModules_; // import file:"x" -> its scope (loaded once)
     
     // Settings hierarchy (for reload)
     std::string userConfigPath_;

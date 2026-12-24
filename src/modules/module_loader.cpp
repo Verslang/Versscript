@@ -1080,7 +1080,7 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
             
             auto srv = Value::makeObject();
             srv->objectValue["port"] = Value::makeInt(port);
-            srv->objectValue["host"] = Value::makeString("0.0.0.0");
+            srv->objectValue["host"] = Value::makeString(args.size() > 1 ? args[1]->toString() : "0.0.0.0");
             srv->objectValue["running"] = Value::makeBool(false);
             srv->objectValue["_routes"] = Value::makeObject();
 
@@ -1137,6 +1137,10 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = INADDR_ANY;
+            {
+                std::string host = srv->objectValue.count("host") ? srv->objectValue["host"]->toString() : "0.0.0.0";
+                if (host == "127.0.0.1" || host == "localhost") addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            }
             addr.sin_port = htons((u_short)port);
 
             if (bind(listenSocket, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
@@ -1151,7 +1155,7 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
                 throw std::runtime_error("Listen failed");
             }
 
-            std::cout << "Server listening on http://0.0.0.0:" << port << std::endl;
+            std::cout << "Server listening on http://" << srv->objectValue["host"]->toString() << ":" << port << std::endl;
 
             while (srv->objectValue["running"]->toBool()) {
                 SOCKET clientSocket = accept(listenSocket, nullptr, nullptr);
@@ -1203,12 +1207,39 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
 
                 // Find matching route
                 bool routeFound = false;
+                std::string contentType = "text/html; charset=utf-8";
+                {
+                    auto q = path.find('?');
+                    req->objectValue["query"] = Value::makeString(q == std::string::npos ? "" : path.substr(q + 1));
+                    if (q != std::string::npos) { path = path.substr(0, q); req->objectValue["path"] = Value::makeString(path); }
+                }
                 std::string routeKey = method + " " + path;
+                // exact match first, then "GET /prefix/*", then "GET *"
+                ValuePtr chosen;
+                size_t bestPrefix = 0;
                 for (auto& [routePath, handler] : routes->objectValue) {
-                    if (routePath == routeKey && handler->type == ValueType::FUNCTION) {
+                    if (handler->type != ValueType::FUNCTION) continue;
+                    if (routePath == routeKey) { chosen = handler; bestPrefix = std::string::npos; break; }
+                    if (routePath.size() >= 2 && routePath.compare(routePath.size() - 2, 2, "/*") == 0) {
+                        std::string pre = routePath.substr(0, routePath.size() - 1);   // "GET /docs/"
+                        if (routeKey.compare(0, pre.size(), pre) == 0 && pre.size() > bestPrefix) { chosen = handler; bestPrefix = pre.size(); }
+                    }
+                    if ((routePath == method + " *" || routePath == "*") && !chosen) { chosen = handler; }
+                }
+                for (auto& [routePath, handler] : routes->objectValue) {
+                    if (!chosen || handler != chosen) continue;
+                    {
                         routeFound = true;
                         if (runtime_) {
-                            auto result = runtime_->callFunction(handler, {req, res}, runtime_->globalEnv());
+                            ValuePtr result;
+                            try {
+                                result = runtime_->callFunction(handler, {req, res}, runtime_->globalEnv());
+                            } catch (const std::exception& e) {
+                                statusCode = 500;
+                                responseBody = std::string("<h1>500</h1><pre>") + e.what() + "</pre>";
+                                std::cerr << "server: handler for " << routeKey << " failed: " << e.what() << std::endl;
+                            }
+                            if (result && result->type == ValueType::STRING) responseBody = result->toString();
                             // Support returning {status: N, body: "..."} pattern
                             if (result && result->type == ValueType::OBJECT) {
                                 auto bodyIt = result->objectValue.find("body");
@@ -1219,6 +1250,8 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
                                 if (statusIt != result->objectValue.end()) {
                                     statusCode = (int)statusIt->second->toInt();
                                 }
+                                auto typeIt = result->objectValue.find("type");
+                                if (typeIt != result->objectValue.end()) contentType = typeIt->second->toString();
                             }
                         }
                         break;
@@ -1231,8 +1264,11 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
                 }
 
                 // Send HTTP response
-                std::string httpResponse = "HTTP/1.1 " + std::to_string(statusCode) + " OK\r\n"
-                    "Content-Type: text/html; charset=utf-8\r\n"
+                const char* reason = statusCode == 200 ? "OK" : statusCode == 204 ? "No Content" : statusCode == 301 ? "Moved Permanently" :
+                    statusCode == 302 ? "Found" : statusCode == 400 ? "Bad Request" : statusCode == 403 ? "Forbidden" :
+                    statusCode == 404 ? "Not Found" : statusCode == 500 ? "Internal Server Error" : "OK";
+                std::string httpResponse = "HTTP/1.1 " + std::to_string(statusCode) + " " + reason + "\r\n"
+                    "Content-Type: " + contentType + "\r\n"
                     "Content-Length: " + std::to_string(responseBody.size()) + "\r\n"
                     "Connection: close\r\n\r\n" + responseBody;
 
@@ -1264,7 +1300,7 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
                 throw std::runtime_error("Listen failed");
             }
 
-            std::cout << "Server listening on http://0.0.0.0:" << port << std::endl;
+            std::cout << "Server listening on http://" << srv->objectValue["host"]->toString() << ":" << port << std::endl;
 
             while (srv->objectValue["running"]->toBool()) {
                 int clientFd = accept(listenFd, nullptr, nullptr);
@@ -1295,12 +1331,39 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
                     });
 
                 bool routeFound = false;
+                std::string contentType = "text/html; charset=utf-8";
+                {
+                    auto q = path.find('?');
+                    req->objectValue["query"] = Value::makeString(q == std::string::npos ? "" : path.substr(q + 1));
+                    if (q != std::string::npos) { path = path.substr(0, q); req->objectValue["path"] = Value::makeString(path); }
+                }
                 std::string routeKey = method + " " + path;
+                // exact match first, then "GET /prefix/*", then "GET *"
+                ValuePtr chosen;
+                size_t bestPrefix = 0;
                 for (auto& [routePath, handler] : routes->objectValue) {
-                    if (routePath == routeKey && handler->type == ValueType::FUNCTION) {
+                    if (handler->type != ValueType::FUNCTION) continue;
+                    if (routePath == routeKey) { chosen = handler; bestPrefix = std::string::npos; break; }
+                    if (routePath.size() >= 2 && routePath.compare(routePath.size() - 2, 2, "/*") == 0) {
+                        std::string pre = routePath.substr(0, routePath.size() - 1);   // "GET /docs/"
+                        if (routeKey.compare(0, pre.size(), pre) == 0 && pre.size() > bestPrefix) { chosen = handler; bestPrefix = pre.size(); }
+                    }
+                    if ((routePath == method + " *" || routePath == "*") && !chosen) { chosen = handler; }
+                }
+                for (auto& [routePath, handler] : routes->objectValue) {
+                    if (!chosen || handler != chosen) continue;
+                    {
                         routeFound = true;
                         if (runtime_) {
-                            auto result = runtime_->callFunction(handler, {req, res}, runtime_->globalEnv());
+                            ValuePtr result;
+                            try {
+                                result = runtime_->callFunction(handler, {req, res}, runtime_->globalEnv());
+                            } catch (const std::exception& e) {
+                                statusCode = 500;
+                                responseBody = std::string("<h1>500</h1><pre>") + e.what() + "</pre>";
+                                std::cerr << "server: handler for " << routeKey << " failed: " << e.what() << std::endl;
+                            }
+                            if (result && result->type == ValueType::STRING) responseBody = result->toString();
                             if (result && result->type == ValueType::OBJECT) {
                                 auto bodyIt = result->objectValue.find("body");
                                 if (bodyIt != result->objectValue.end()) {
@@ -1310,6 +1373,8 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
                                 if (statusIt != result->objectValue.end()) {
                                     statusCode = (int)statusIt->second->toInt();
                                 }
+                                auto typeIt = result->objectValue.find("type");
+                                if (typeIt != result->objectValue.end()) contentType = typeIt->second->toString();
                             }
                         }
                         break;
@@ -1318,7 +1383,8 @@ void ModuleLoader::registerServerModule(std::shared_ptr<Environment> env) {
 
                 if (!routeFound) { statusCode = 404; responseBody = "Not Found"; }
 
-                std::string httpResponse = "HTTP/1.1 " + std::to_string(statusCode) + " OK\r\n"
+                std::string httpResponse = "HTTP/1.1 " + std::to_string(statusCode) + (statusCode == 404 ? " Not Found" : statusCode == 500 ? " Internal Server Error" : " OK") + "\r\n"
+                    "Content-Type: " + contentType + "\r\n"
                     "Content-Length: " + std::to_string(responseBody.size()) + "\r\n"
                     "Connection: close\r\n\r\n" + responseBody;
 

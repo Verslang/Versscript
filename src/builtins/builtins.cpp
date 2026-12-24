@@ -1573,7 +1573,9 @@ void Builtins::registerSystem(std::shared_ptr<Environment> env, Runtime* rt) {
     });
 
     defineFunc(env, "indexOf", [](std::vector<ValuePtr> args) -> ValuePtr {
-        auto pos = args[0]->toString().find(args[1]->toString());
+        // indexOf(text, part [, start])
+        size_t from = args.size() > 2 && args[2]->toInt() > 0 ? (size_t)args[2]->toInt() : 0;
+        auto pos = args[0]->toString().find(args[1]->toString(), from);
         return Value::makeInt(pos != std::string::npos ? (int64_t)pos : -1);
     });
 
