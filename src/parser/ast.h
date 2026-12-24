@@ -85,9 +85,16 @@ enum class NodeType {
     LAMBDA_EXPR,
 };
 
+struct Value;
+
 struct ASTNode {
     NodeType type;
     Token token;
+
+    // Interpreter caches (filled lazily on first evaluation)
+    int opCode = -1;                       // decoded operator for binary/unary nodes
+    int scopeFlag = -1;                    // block: 1 = declares names (needs own scope), 0 = not
+    std::shared_ptr<Value> cachedValue;    // literal value, built once
     
     // Generic children
     std::vector<ASTNodePtr> children;
@@ -100,6 +107,7 @@ struct ASTNode {
     // For declarations
     std::string name;
     std::vector<std::string> params;
+    std::vector<ASTNodePtr> paramDefaults;   // default value per parameter (nullptr = none)
     
     // For class
     std::string parentClass;

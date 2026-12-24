@@ -52,12 +52,18 @@ set(VERSSCRIPT_SOURCES
     src/compiler/compiler.cpp
     src/debugger/debugger.h
     src/debugger/debugger.cpp
+    src/runtime/diagnostics.cpp
 )
 
 # Main executable
 add_executable(verss ${VERSSCRIPT_SOURCES})
 target_include_directories(verss PRIVATE src)
 target_link_libraries(verss PRIVATE Threads::Threads ${PLATFORM_LIBS})
+if(MSVC)
+    target_link_options(verss PRIVATE /STACK:67108864)
+else()
+    target_link_options(verss PRIVATE -Wl,-z,stacksize=67108864)
+endif()
 
 # Install
 install(TARGETS verss DESTINATION bin)

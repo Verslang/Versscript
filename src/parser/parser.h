@@ -96,6 +96,14 @@ private:
     ASTNodePtr parseObjectLiteral();
     ASTNodePtr parseArrayLiteral();
     ASTNodePtr parseLambda();
+    bool isArrowLambdaStart() const;
+    std::string expectName(const std::string& msg);
+    // Nodes made without an explicit token get the current token's location,
+    // so runtime errors and stack traces can always point at a source line.
+    ASTNodePtr makeNode(NodeType type) { return versscript::makeNode(type, current()); }
+    ASTNodePtr makeNode(NodeType type, const Token& tok) { return versscript::makeNode(type, tok); }
+    std::vector<ASTNodePtr> lastDefaults_;
+    ASTNodePtr parseArrowLambda();
     std::vector<std::string> parseParameterList();
     std::vector<ASTNodePtr> parseArgumentList();
 };

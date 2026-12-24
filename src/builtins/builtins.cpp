@@ -86,7 +86,7 @@ void Builtins::registerIO(std::shared_ptr<Environment> env, Runtime* rt) {
             if (i > 0) std::cout << " ";
             std::cout << args[i]->toString();
         }
-        std::cout << std::endl;
+        std::cout << '\n';   // no per-line flush; std::cerr and std::cin are tied to std::cout
         return Value::makeNone();
     });
 
@@ -705,6 +705,10 @@ void Builtins::registerString(std::shared_ptr<Environment> env, Runtime* rt) {
             std::string delim = args.size() > 1 ? args[1]->toString() : " ";
             auto arr = Value::makeArray();
             size_t pos = 0;
+            if (delim.empty()) {   // split("abc", "") -> ["a", "b", "c"]
+                for (char ch : s) arr->arrayValue.push_back(Value::makeString(std::string(1, ch)));
+                return arr;
+            }
             while ((pos = s.find(delim)) != std::string::npos) {
                 arr->arrayValue.push_back(Value::makeString(s.substr(0, pos)));
                 s.erase(0, pos + delim.length());
@@ -725,7 +729,7 @@ void Builtins::registerString(std::shared_ptr<Environment> env, Runtime* rt) {
             std::string s = args[0]->toString();
             std::string from = args[1]->toString(), to = args[2]->toString();
             size_t pos = 0;
-            while ((pos = s.find(from, pos)) != std::string::npos) {
+            while (!from.empty() && (pos = s.find(from, pos)) != std::string::npos) {
                 s.replace(pos, from.length(), to);
                 pos += to.length();
             }
@@ -848,7 +852,7 @@ void Builtins::registerString(std::shared_ptr<Environment> env, Runtime* rt) {
         {"count", [](std::vector<ValuePtr> args) -> ValuePtr {
             std::string s = args[0]->toString(), sub = args[1]->toString();
             int count = 0; size_t pos = 0;
-            while ((pos = s.find(sub, pos)) != std::string::npos) { count++; pos += sub.length(); }
+            while (!sub.empty() && (pos = s.find(sub, pos)) != std::string::npos) { count++; pos += sub.length(); }
             return Value::makeInt(count);
         }},
         {"charCodeAt", [](std::vector<ValuePtr> args) -> ValuePtr {
@@ -1477,7 +1481,12 @@ void Builtins::registerSystem(std::shared_ptr<Environment> env, Runtime* rt) {
     defineFunc(env, "instanceof", [](std::vector<ValuePtr> args) -> ValuePtr {
         if (args.size() < 2) return Value::makeBool(false);
         if (args[0]->type == ValueType::INSTANCE) {
-            return Value::makeBool(args[0]->className == args[1]->toString());
+            // accept a class value or a class name; walk up the inheritance chain
+            std::string want = args[1]->classDef ? args[1]->classDef->name : args[1]->toString();
+            if (args[0]->className == want) return Value::makeBool(true);
+            for (auto c = args[0]->instanceClass; c; c = c->parent)
+                if (c->name == want || c->parentName == want) return Value::makeBool(true);
+            return Value::makeBool(false);
         }
         return Value::makeBool(false);
     });
@@ -1521,6 +1530,10 @@ void Builtins::registerSystem(std::shared_ptr<Environment> env, Runtime* rt) {
         std::string delim = args.size() > 1 ? args[1]->toString() : " ";
         auto arr = Value::makeArray();
         size_t pos = 0;
+        if (delim.empty()) {   // split("abc", "") -> ["a", "b", "c"]
+            for (char ch : s) arr->arrayValue.push_back(Value::makeString(std::string(1, ch)));
+            return arr;
+        }
         while ((pos = s.find(delim)) != std::string::npos) {
             arr->arrayValue.push_back(Value::makeString(s.substr(0, pos)));
             s.erase(0, pos + delim.length());
@@ -1575,7 +1588,7 @@ void Builtins::registerSystem(std::shared_ptr<Environment> env, Runtime* rt) {
         std::string s = args[0]->toString();
         std::string from = args[1]->toString(), to = args[2]->toString();
         size_t pos = 0;
-        while ((pos = s.find(from, pos)) != std::string::npos) {
+        while (!from.empty() && (pos = s.find(from, pos)) != std::string::npos) {
             s.replace(pos, from.length(), to);
             pos += to.length();
         }

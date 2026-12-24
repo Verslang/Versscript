@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cstdlib>
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -54,7 +57,16 @@ namespace Color {
     constexpr const char* BWhite    = "\033[1;37m";
 }
 
-static const char* VERSION = "1.0.0";
+static const char* VERSION = "2.0.0";
+
+// Debug / diagnostics options shared by every way of running a script.
+struct RunOptions {
+    bool trace = false;      // --trace : print each statement
+    bool timing = false;     // --time  : function profile on exit
+    bool step = false;       // --step  : start in the step debugger
+    std::vector<std::pair<std::string, int>> breaks;   // --break=file:line
+};
+static RunOptions g_run;
 static const char* BANNER = R"(
  __     __                         _       _   
  \ \   / /__ _ __ ___ ___  ___ _ _(_)_ __ | |_ 
@@ -77,6 +89,8 @@ void printHelp() {
     std::cout << "    " << Color::Gray << "--independent        Bundle verss runtime (no installation needed)" << Color::Reset << std::endl;
     std::cout << "    " << Color::Gray << "--dependent          Requires verss in PATH (smaller output)" << Color::Reset << std::endl;
     std::cout << "    " << Color::Gray << "--no-window          Hide console window (GUI/background app)" << Color::Reset << std::endl;
+    std::cout << "  " << Color::BCyan << "verss dll" << Color::Reset << " <file.vs> [-o output.dll]  Compile to Windows DLL" << std::endl;
+    std::cout << "    " << Color::Gray << "--exports <fn,...>   Comma-separated list of functions to export" << Color::Reset << std::endl;
     std::cout << "  " << Color::BCyan << "verss build" << Color::Reset << " <file.vs> [-o output]    Build to .vsbin binary" << std::endl;
     std::cout << "    " << Color::Gray << "--debug              Include debug information" << Color::Reset << std::endl;
     std::cout << "  " << Color::BCyan << "verss obfuscate" << Color::Reset << " <file.vs> [-o out] Obfuscate a Versscript file" << std::endl;
@@ -88,12 +102,19 @@ void printHelp() {
     std::cout << "  " << Color::BCyan << "verss repl" << Color::Reset << "                    Start interactive REPL" << std::endl;
     std::cout << "  " << Color::BCyan << "verss check" << Color::Reset << " <file.vs>         Check syntax without running" << std::endl;
     std::cout << "  " << Color::BCyan << "verss fmt" << Color::Reset << " <file.vs>           Format a Versscript file" << std::endl;
+    std::cout << "  " << Color::BCyan << "verss test" << Color::Reset << " [dir]             Run smoke tests (expect-output: / expect-exit: comments)" << std::endl;
     std::cout << "  " << Color::BCyan << "verss version" << Color::Reset << "                 Show version" << std::endl;
     std::cout << "  " << Color::BCyan << "verss help" << Color::Reset << "                    Show this help" << std::endl;
     std::cout << std::endl;
     std::cout << Color::BWhite << "Options:" << Color::Reset << std::endl;
     std::cout << "  " << Color::Yellow << "--dev" << Color::Reset << "              Enable developer mode (all permissions)" << std::endl;
-    std::cout << "  " << Color::Yellow << "--debug" << Color::Reset << "            Enable debug output" << std::endl;
+    std::cout << "  " << Color::Yellow << "--debug" << Color::Reset << "            Debug mode: settings summary, stack traces, timing" << std::endl;
+    std::cout << "  " << Color::Yellow << "--trace" << Color::Reset << "            Print every statement as it executes" << std::endl;
+    std::cout << "  " << Color::Yellow << "--time" << Color::Reset << "             Per-function time profile on exit" << std::endl;
+    std::cout << "  " << Color::Yellow << "--break=file:line" << Color::Reset << "  Stop in the debugger at a line (repeatable)" << std::endl;
+    std::cout << "  " << Color::Yellow << "--step" << Color::Reset << "             Start in the step debugger (vsdb)" << std::endl;
+    std::cout << "  " << Color::Yellow << "--strict" << Color::Reset << "           strictMode: undeclared assignments are errors" << std::endl;
+    std::cout << "  " << Color::Yellow << "-nowarn / --werror" << Color::Reset << " Hide warnings / treat warnings as errors" << std::endl;
     std::cout << "  " << Color::Yellow << "--comment-mode" << Color::Reset << " <m> Set comment mode (python, java, lua, etc.)" << std::endl;
     std::cout << "  " << Color::Yellow << "-O<level>" << Color::Reset << "          Optimization level (0-3) for compilation" << std::endl;
     std::cout << "  " << Color::Yellow << "-key:value" << Color::Reset << "         Override settings (e.g., -ram:4096mb -instances:64)" << std::endl;
@@ -177,6 +198,41 @@ void runREPL() {
     std::cout << Color::Dim << "Goodbye!" << Color::Reset << std::endl;
 }
 
+static Runtime* g_activeRuntime = nullptr;
+
+static std::string errorCategory(const std::string& msg) {
+    auto has = [&](const char* t) { return msg.find(t) != std::string::npos; };
+    if (has("strictMode")) return "StrictModeError";
+    if (has("assert")) return "AssertionError";
+    if (has("Undefined variable") || has("is not a")) return "ReferenceError";
+    if (has("Cannot open") || has("not found")) return "ModuleError";
+    if (has("Permission") || has("permission") || has("not permitted")) return "PermissionError";
+    if (has("Division by zero") || has("Modulo by zero")) return "MathError";
+    if (has("Maximum call depth")) return "RecursionError";
+    if (has("type") || has("not a function") || has("not a class")) return "TypeError";
+    if (has("Infinite loop") || has("exceeded")) return "RuntimeError";
+    if (has("Community module") || has("import") || has("Install it with")) return "ImportError";
+    if (has("settings")) return "ConfigError";
+    return "Error";
+}
+
+// Print "Category: message", the location, the source line and a caret.
+static void printScriptError(const std::string& msg, const std::string& file, int line, int column) {
+    std::cerr << "\033[1;31m" << errorCategory(msg) << "\033[0m: " << msg << std::endl;
+    if (line <= 0) return;
+    std::cerr << "  \033[36m--> " << file << ":" << line << ":" << column << "\033[0m" << std::endl;
+    std::ifstream src(file);
+    std::string text;
+    int n = 0;
+    while (std::getline(src, text) && ++n < line) {}
+    if (n == line) {
+        if (!text.empty() && text.back() == '\r') text.pop_back();
+        std::cerr << "  " << n << " | " << text << std::endl;
+        std::cerr << "  " << std::string(std::to_string(n).size(), ' ') << " | "
+                  << std::string(std::max(0, column - 1), ' ') << "\033[1;31m^\033[0m" << std::endl;
+    }
+}
+
 int runFile(const std::string& filename, bool devMode, bool debugMode,
             const std::vector<std::pair<std::string, std::string>>& cliOverrides = {}) {
     if (!std::filesystem::exists(filename)) {
@@ -193,8 +249,35 @@ int runFile(const std::string& filename, bool devMode, bool debugMode,
         if (!cliOverrides.empty()) {
             runtime.applyCliOverrides(cliOverrides);
         }
-        runtime.executeFile(filename);
-        return 0;
+        runtime.setDebugMode(debugMode);
+        runtime.setTrace(g_run.trace);
+        runtime.setTiming(g_run.timing || debugMode);
+        runtime.setStepMode(g_run.step);
+        for (auto& [f, l] : g_run.breaks)
+            runtime.addBreakpoint(f.empty() ? std::filesystem::path(filename).filename().string() : f, l);
+        g_activeRuntime = &runtime;
+        int rc = 0;
+        try {
+            runtime.executeFile(filename);
+        } catch (const ScriptError& e) {
+            std::cout.flush();
+            printScriptError(e.what(), e.file, e.line, e.column);
+            runtime.printStackTrace(std::cerr, e.stack);
+            rc = 1;
+        }
+        std::cout.flush();
+        if (runtime.testsRun() > 0) {
+            std::cerr << (runtime.testsFailed() ? "\033[1;31m" : "\033[1;32m") << runtime.testsPassed() << " passed, "
+                      << runtime.testsFailed() << " failed\033[0m" << std::endl;
+            if (runtime.testsFailed()) rc = 1;
+        }
+        if (g_run.timing || debugMode) runtime.printTimingReport(std::cerr);
+        if (runtime.warningsAreErrors() && runtime.warningCount() > 0 && rc == 0) {
+            std::cerr << "\033[1;31mError\033[0m: " << runtime.warningCount() << " warning(s) treated as errors (warnings=error)" << std::endl;
+            rc = 1;
+        }
+        g_activeRuntime = nullptr;
+        return rc;
     } catch (const ParseError& e) {
         std::cerr << "\033[1;31mSyntaxError\033[0m: " << e.what() << std::endl;
         if (e.line > 0) {
@@ -763,6 +846,179 @@ static bool tryRunEmbeddedScript(const char* exePath) {
     return false;
 }
 
+// verss test [dir|file...]  — run every .vs file as a separate process and
+// check directives written in comments:
+//   expect-output: text   (repeatable, compared with stdout+stderr lines that are not warnings)
+//   expect-exit: N        (default 0)
+//   expect-error: text    (output must contain text)
+//   flags: --strict ...   (extra command-line flags)
+static int runTestSuite(const char* self, const std::vector<std::string>& targetsIn) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> targets = targetsIn;
+    if (targets.empty()) for (auto d : {"tests/smoke", "tests"}) if (fs::exists(d)) { targets.push_back(d); break; }
+    std::vector<fs::path> files;
+    for (auto& t : targets) {
+        if (fs::is_directory(t)) {
+            for (auto& e : fs::recursive_directory_iterator(t))
+                if (e.is_regular_file() && (e.path().extension() == ".vs" || e.path().extension() == ".verss")) files.push_back(e.path());
+        } else if (fs::exists(t)) files.push_back(t);
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) { std::cerr << "test: no .vs files found" << std::endl; return 1; }
+    char exeBuf[1024] = {0};
+#ifdef _WIN32
+    GetModuleFileNameA(nullptr, exeBuf, sizeof(exeBuf));
+#else
+    std::strncpy(exeBuf, self, sizeof(exeBuf) - 1);
+#endif
+    fs::path work = fs::temp_directory_path() / "verss-tests";
+    fs::create_directories(work);
+    int pass = 0, fail = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    for (auto& f : files) {
+        std::ifstream in(f);
+        std::string line, expectOut, expectErr, flags;
+        int expectExit = 0;
+        bool hasOut = false;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto take = [&](const char* key, std::string& dst) {
+                auto p = line.find(key);
+                if (p == std::string::npos) return false;
+                dst = line.substr(p + std::strlen(key));
+                if (!dst.empty() && dst[0] == ' ') dst.erase(0, 1);
+                return true;
+            };
+            std::string v;
+            if (take("expect-output:", v)) { expectOut += v + "\n"; hasOut = true; }
+            else if (take("expect-exit:", v)) expectExit = std::atoi(v.c_str());
+            else if (take("expect-error:", v)) expectErr = v;
+            else if (take("flags:", v)) flags = v;
+        }
+        fs::path out = work / (f.stem().string() + ".out");
+        std::string cmd = "\"\"" + std::string(exeBuf) + "\" \"" + f.string() + "\" " + flags + " > \"" + out.string() + "\" 2>&1\"";
+        int rc = std::system(cmd.c_str());
+        std::ifstream o(out, std::ios::binary);
+        std::stringstream ss; ss << o.rdbuf();
+        std::string colored = ss.str(), raw, clean, l2;
+        for (size_t p = 0; p < colored.size(); ++p) {   // strip ANSI colour codes
+            if (colored[p] == '\033' && p + 1 < colored.size() && colored[p + 1] == '[') {
+                p += 2;
+                while (p < colored.size() && !std::isalpha((unsigned char)colored[p])) ++p;
+                continue;
+            }
+            raw += colored[p];
+        }
+        std::istringstream ls(raw);
+        while (std::getline(ls, l2)) {
+            if (!l2.empty() && l2.back() == '\r') l2.pop_back();
+            // diagnostics on stderr are checked with expect-error, not expect-output
+            if (l2.rfind("warning[", 0) == 0 || l2.rfind("  Add one as", 0) == 0 || l2.rfind("  (silence", 0) == 0 ||
+                l2.rfind("[debug", 0) == 0 || l2.rfind("[trace]", 0) == 0) continue;
+            clean += l2 + "\n";
+        }
+        std::string why;
+        if (rc != expectExit) why = "exit code " + std::to_string(rc) + ", expected " + std::to_string(expectExit) + "\n        output: " + raw.substr(0, 500);
+        else if (!expectErr.empty() && raw.find(expectErr) == std::string::npos) why = "output does not contain '" + expectErr + "'\n        output: " + raw.substr(0, 500);
+        else if (hasOut && clean != expectOut) why = "output mismatch\n        expected: " + expectOut + "        actual:   " + clean;
+        if (why.empty()) { ++pass; std::cout << "  \033[32mPASS\033[0m  " << f.string() << std::endl; }
+        else { ++fail; std::cout << "  \033[31mFAIL\033[0m  " << f.string() << "\n        " << why << std::endl; }
+    }
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "\n" << pass << " passed, " << fail << " failed (" << ms << " ms)" << std::endl;
+    return fail ? 1 : 0;
+}
+
+// ─────────────────────────────────────────────────────────────
+// Versatile (.vtile): one file with `versscript { }` and `verslang { }` blocks.
+//   * verslang blocks are joined and compiled with `verslang` into a DLL
+//     next to the file (name.vtile.dll) — this type-checks them and gives a
+//     library the script side can load;
+//   * versscript blocks run in order as one script (state is shared).
+// Lines belonging to the other language are blanked, so error line numbers
+// match the .vtile file.
+// ─────────────────────────────────────────────────────────────
+static int runVtile(const std::string& path, bool devMode, bool debugMode,
+                    const std::vector<std::pair<std::string, std::string>>& cliOverrides) {
+    namespace fs = std::filesystem;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { std::cerr << "Error: cannot open " << path << std::endl; return 1; }
+    std::vector<std::string> lines;
+    std::string ln;
+    while (std::getline(in, ln)) { if (!ln.empty() && ln.back() == '\r') ln.pop_back(); lines.push_back(ln); }
+
+    std::vector<std::string> vs(lines.size()), vl(lines.size());
+    int vsBlocks = 0, vlBlocks = 0;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string t = lines[i];
+        size_t a = t.find_first_not_of(" \t");
+        t = a == std::string::npos ? "" : t.substr(a);
+        bool isVs = t.rfind("versscript", 0) == 0 && t.find('{') != std::string::npos;
+        bool isVl = t.rfind("verslang", 0) == 0 && t.find('{') != std::string::npos;
+        if (!isVs && !isVl) {
+            if (!t.empty() && t.rfind("\xC2\xA7", 0) != 0 && t.rfind("//", 0) != 0)
+                std::cerr << "warning[vtile]: " << path << ":" << (i + 1) << ": code outside a block is ignored" << std::endl;
+            continue;
+        }
+        (isVs ? vsBlocks : vlBlocks)++;
+        int depth = 0;
+        bool started = false;
+        size_t j = i;
+        for (; j < lines.size(); ++j) {
+            const std::string& L = lines[j];
+            bool inStr = false;
+            char q = 0;
+            size_t from = (j == i) ? L.find('{') : 0;
+            std::string body;
+            for (size_t k = from; k < L.size(); ++k) {
+                char c = L[k];
+                if (inStr) { if (c == '\\') { ++k; continue; } if (c == q) inStr = false; continue; }
+                if (c == '"' || c == '\'') { inStr = true; q = c; continue; }
+                if ((unsigned char)c == 0xC2 && k + 1 < L.size() && (unsigned char)L[k + 1] == 0xA7) break;
+                if (c == '/' && k + 1 < L.size() && L[k + 1] == '/') break;
+                if (c == '{') { ++depth; started = true; }
+                else if (c == '}') --depth;
+            }
+            if (j != i && !(started && depth == 0)) (isVs ? vs : vl)[j] = L;
+            if (started && depth == 0) {
+                // closing line: keep anything before the final brace
+                if (j != i) {
+                    size_t cb = L.rfind('}');
+                    (isVs ? vs : vl)[j] = L.substr(0, cb);
+                }
+                break;
+            }
+        }
+        i = j;
+    }
+
+    int rc = 0;
+    if (vlBlocks > 0) {
+        fs::path src = fs::temp_directory_path() / ("vtile_" + fs::path(path).stem().string() + ".vlang");
+        { std::ofstream o(src, std::ios::binary); for (auto& l : vl) o << l << "\n"; }
+        fs::path dll = fs::path(path).string() + ".dll";
+        std::string cmd = "verslang \"" + src.string() + "\" --format dll -o \"" + dll.string() + "\"";
+        std::cout.flush();
+        std::cerr << "\033[36m[vtile]\033[0m compiling " << vlBlocks << " verslang block(s) -> " << dll.filename().string() << std::endl;
+        int crc = std::system(("\"" + cmd + "\"").c_str());
+        if (crc != 0) {
+            std::cerr << "\033[1;31m[vtile]\033[0m verslang blocks failed to compile (line numbers refer to " << path << ")" << std::endl;
+            rc = 1;
+        }
+    }
+    if (vsBlocks > 0) {
+        fs::path src = fs::temp_directory_path() / ("vtile_" + fs::path(path).stem().string() + ".vs");
+        {
+            std::ofstream o(src, std::ios::binary);
+            for (auto& l : vs) o << l << "\n";
+        }
+        int src_rc = runFile(src.string(), devMode, debugMode, cliOverrides);
+        if (src_rc != 0) rc = src_rc;
+    }
+    if (!vsBlocks && !vlBlocks) { std::cerr << "Error: no versscript { } or verslang { } blocks in " << path << std::endl; return 1; }
+    return rc;
+}
+
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
     enableVirtualTerminal();
@@ -792,6 +1048,19 @@ int main(int argc, char* argv[]) {
         std::string arg = argv[i];
         if (arg == "--dev") devMode = true;
         else if (arg == "--debug") debugMode = true;
+        else if (arg == "--trace") g_run.trace = true;
+        else if (arg == "--time" || arg == "--profile") g_run.timing = true;
+        else if (arg == "--step") g_run.step = true;
+        else if (arg == "-nowarn" || arg == "--no-warnings") cliOverrides.push_back({"warnings", "off"});
+        else if (arg == "--werror") cliOverrides.push_back({"warnings", "error"});
+        else if (arg == "--strict") cliOverrides.push_back({"strictMode", "true"});
+        else if (arg.rfind("--break=", 0) == 0) {
+            std::string spec = arg.substr(8);
+            auto c = spec.rfind(':');
+            std::string f = c == std::string::npos ? "" : spec.substr(0, c);
+            int l = std::atoi((c == std::string::npos ? spec : spec.substr(c + 1)).c_str());
+            if (l > 0) g_run.breaks.push_back({f, l});
+        }
         else if (arg == "-O0") optLevel = 0;
         else if (arg == "-O1") optLevel = 1;
         else if (arg == "-O2") optLevel = 2;
@@ -888,6 +1157,11 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+    if (command == "test") {
+        std::vector<std::string> targets;
+        for (int i = 2; i < argc; i++) if (argv[i][0] != '-') targets.push_back(argv[i]);
+        return runTestSuite(argv[0], targets);
+    }
     if (command == "run") {
         // Find first non-flag argument as filename
         std::string filename;
@@ -916,6 +1190,7 @@ int main(int argc, char* argv[]) {
                     return 1;
                 }
             }
+            if (ext == ".vtile") return runVtile(filename, devMode, debugMode, cliOverrides);
             return runFile(filename, devMode, debugMode, cliOverrides);
         }
         // Try as project script
@@ -961,6 +1236,36 @@ int main(int argc, char* argv[]) {
             outputFile = std::filesystem::path(input).stem().string();
         }
         return compileFile(input, outputFile, optLevel, compileMode, noWindow);
+    }
+    if (command == "dll") {
+        // Compile a Versscript file to a Windows DLL
+        std::string inputFile;
+        std::string exportList;
+        for (int i = 2; i < argc; i++) {
+            std::string arg = argv[i];
+            if (arg == "-o" && i + 1 < argc) { outputFile = argv[++i]; continue; }
+            if (arg == "--exports" && i + 1 < argc) { exportList = argv[++i]; continue; }
+            if (arg[0] != '-') { inputFile = arg; continue; }
+        }
+        if (inputFile.empty()) {
+            std::cerr << Color::BRed << "Error" << Color::Reset << ": No input file specified" << std::endl;
+            std::cerr << "Usage: verss dll <file.vs> [-o output.dll] [--exports fn1,fn2]" << std::endl;
+            return 1;
+        }
+        if (outputFile.empty()) {
+            outputFile = std::filesystem::path(inputFile).stem().string() + ".dll";
+        }
+        Compiler compiler;
+        compiler.setMode("independent");
+        compiler.setNoWindow(true);  // DLLs don't have console windows
+        if (compiler.compileDLL(inputFile, outputFile, exportList)) {
+            return 0;
+        } else {
+            for (auto& err : compiler.errors()) {
+                std::cerr << Color::BRed << "Error" << Color::Reset << ": " << err << std::endl;
+            }
+            return 1;
+        }
     }
     if (command == "build") {
         std::string inputFile;
@@ -1082,6 +1387,7 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
         }
+        if (ext == ".vtile") return runVtile(command, devMode, debugMode, cliOverrides);
         return runFile(command, devMode, debugMode, cliOverrides);
     }
     

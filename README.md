@@ -171,6 +171,20 @@ Versscript compiles to native executables, includes a full DAP-compatible debugg
 
 ---
 
+## What's new in 2.0
+
+- **Settings are optional.** A script without a `<settings:>` block runs with safe defaults and prints one warning. The comment style is detected automatically (`//`, `#`, `-- `, `§`). Unknown or misspelled settings produce a warning with a suggestion. `-nowarn` silences warnings and `--werror` turns them into errors. Settings can also be written as a multi-line `<settings:> ... </settings:>` block.
+- **Debugging**: `--debug` (settings summary, stack traces, timing), `--trace`, `--time`, `--step` (the vsdb step debugger), `--break=file:line`, plus the builtins `debug()`, `stacktrace()` and `breakpoint()`. Errors show the file, line, the source line and a caret.
+- **Testing**: `verss test [dir]` runs every script in `tests/smoke` and checks `// expect-output:` / `// expect-exit:` comments. Inside scripts you can use `test(name, fn)`, `assertEqual` and `assertThrows`.
+- **Language**: arrow lambdas `(x) => x * 2`, default parameters, `...rest` parameters, compound assignment on members and indexes (`a[i] += 1`, `%=`), `forever { }`, `func init` constructors, method chains across lines, keywords usable as names, and `"${var}"` interpolation.
+- **Builtins**: `Math`, `JSON`, `String`, `Regex`, `File` globals. The array helpers `push`, `pop`, `shift`, `unshift`, `reverse`, `sort`, `slice` and `includes`, and `split(s, "")` splits into characters.
+- **Mixed `.vtile` files**: `versscript { }` and `verslang { }` blocks in one file. The Verslang part is compiled to a DLL with `verslang`, then the script runs.
+- **Faster**: control flow without exceptions, cached literals, opcode-dispatched operators and lazily allocated objects (a typical benchmark went from 1.12 s to 0.27 s).
+- **Fixed**: empty patterns in `split`, `replace`, `count` and templates used to loop forever and could use up all memory.
+- **Strict mode**: `--strict` or `strictMode=true` makes assigning to an undeclared variable an error. `functions=immutable` is enforced.
+
+---
+
 ## Features at a Glance
 
 | Category | Highlights |

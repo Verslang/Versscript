@@ -13,6 +13,11 @@ public:
 
     std::vector<Token> tokenize();
     void setCommentMode(const std::string& mode);
+    // "auto" mode: //, /* */ and § always; '#' anywhere and '-- ' at line start too.
+    // The first non-default style seen is reported so the runtime can warn.
+    bool autoMode() const { return autoMode_; }
+    const std::string& autoCommentStyle() const { return autoStyle_; }
+    int autoCommentLine() const { return autoLine_; }
 
 private:
     std::string source_;
@@ -23,6 +28,10 @@ private:
     std::string commentPrefix_;
     std::string blockCommentStart_;
     std::string blockCommentEnd_;
+    bool autoMode_ = false;
+    std::string autoStyle_;
+    int autoLine_ = 0;
+    bool atLineStart() const;
 
     char current() const;
     char peek(int offset = 1) const;

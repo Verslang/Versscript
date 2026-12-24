@@ -12,6 +12,10 @@ public:
     // Compile a Versscript file to a standalone executable
     bool compile(const std::string& inputFile, const std::string& outputFile);
     
+    // Compile a Versscript file to a Windows DLL
+    bool compileDLL(const std::string& inputFile, const std::string& outputFile,
+                    const std::string& exportList = "");
+    
     // Get compilation errors
     const std::vector<std::string>& errors() const { return errors_; }
     

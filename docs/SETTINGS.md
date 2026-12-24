@@ -18,6 +18,19 @@ Versscript has a powerful multi-level configuration system that controls how scr
 
 Inline settings that apply to a single script file. Place at the top of your `.vs` file.
 
+> **Optional since 2.0.** Without a settings block the script still runs with defaults
+> (comment style detected automatically) and Versscript prints:
+> a warning such as `no <settings:> block in script.vs - running with enforced defaults`. Use `-nowarn` to silence it or
+> `--werror` to make it fail. Unknown keys and bad values are reported as warnings with a
+> "did you mean" suggestion. The multi-line form is also accepted:
+>
+> ```
+> <settings:>
+>     commentMode = javascript
+>     strictMode = true
+> </settings:>
+> ```
+
 ### Syntax
 
 ```versscript

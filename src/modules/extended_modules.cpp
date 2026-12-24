@@ -29,7 +29,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <commdlg.h>
+#include <shlobj.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #undef min
 #undef max
 #else
@@ -236,6 +239,701 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         return result;
     });
     env->define("process", mod);
+}
+
+// ==================== 4b. dll module (Windows only) ====================
+// Provides DLL injection and process search capabilities
+{
+    auto mod = makeModule();
+
+#ifdef _WIN32
+    // dll.findProcess(name) -> {pid, name} or null
+    // Search for a running process by name (e.g., "notepad.exe")
+    defFn(mod, "findProcess", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        std::string targetName = args[0]->toString();
+
+        // Case-insensitive comparison
+        std::string targetLower = targetName;
+        std::transform(targetLower.begin(), targetLower.end(), targetLower.begin(), ::tolower);
+
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return Value::makeNull();
+
+        PROCESSENTRY32 pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32First(snap, &pe)) {
+            do {
+                std::string exeName(pe.szExeFile);
+                std::string exeLower = exeName;
+                std::transform(exeLower.begin(), exeLower.end(), exeLower.begin(), ::tolower);
+                if (exeLower == targetLower || exeLower.find(targetLower) != std::string::npos) {
+                    CloseHandle(snap);
+                    auto result = Value::makeObject();
+                    result->objectValue["pid"] = Value::makeInt((int64_t)pe.th32ProcessID);
+                    result->objectValue["name"] = Value::makeString(exeName);
+                    result->objectValue["parentPid"] = Value::makeInt((int64_t)pe.th32ParentProcessID);
+                    result->objectValue["threads"] = Value::makeInt((int64_t)pe.cntThreads);
+                    return result;
+                }
+            } while (Process32Next(snap, &pe));
+        }
+        CloseHandle(snap);
+        return Value::makeNull();
+    });
+
+    // dll.findAllProcesses(name) -> [{pid, name}, ...]
+    defFn(mod, "findAllProcesses", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeArray();
+        std::string targetName = args[0]->toString();
+        std::string targetLower = targetName;
+        std::transform(targetLower.begin(), targetLower.end(), targetLower.begin(), ::tolower);
+
+        auto results = Value::makeArray();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return results;
+
+        PROCESSENTRY32 pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32First(snap, &pe)) {
+            do {
+                std::string exeName(pe.szExeFile);
+                std::string exeLower = exeName;
+                std::transform(exeLower.begin(), exeLower.end(), exeLower.begin(), ::tolower);
+                if (exeLower == targetLower || exeLower.find(targetLower) != std::string::npos) {
+                    auto entry = Value::makeObject();
+                    entry->objectValue["pid"] = Value::makeInt((int64_t)pe.th32ProcessID);
+                    entry->objectValue["name"] = Value::makeString(exeName);
+                    entry->objectValue["parentPid"] = Value::makeInt((int64_t)pe.th32ParentProcessID);
+                    entry->objectValue["threads"] = Value::makeInt((int64_t)pe.cntThreads);
+                    results->arrayValue.push_back(entry);
+                }
+            } while (Process32Next(snap, &pe));
+        }
+        CloseHandle(snap);
+        return results;
+    });
+
+    // dll.listProcesses() -> [{pid, name}, ...]
+    defFn(mod, "listProcesses", [](std::vector<ValuePtr>) -> ValuePtr {
+        auto results = Value::makeArray();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return results;
+
+        PROCESSENTRY32 pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32First(snap, &pe)) {
+            do {
+                auto entry = Value::makeObject();
+                entry->objectValue["pid"] = Value::makeInt((int64_t)pe.th32ProcessID);
+                entry->objectValue["name"] = Value::makeString(std::string(pe.szExeFile));
+                entry->objectValue["threads"] = Value::makeInt((int64_t)pe.cntThreads);
+                results->arrayValue.push_back(entry);
+            } while (Process32Next(snap, &pe));
+        }
+        CloseHandle(snap);
+        return results;
+    });
+
+    // dll.inject(pid, dllPath) -> {success, error?}
+    // Inject a DLL into a process by PID
+    defFn(mod, "inject", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) {
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("Usage: dll.inject(pid, dllPath)");
+            return r;
+        }
+
+        DWORD pid = (DWORD)args[0]->toInt();
+        std::string dllPath = args[1]->toString();
+
+        // Resolve to absolute path
+        if (!std::filesystem::path(dllPath).is_absolute()) {
+            dllPath = std::filesystem::absolute(dllPath).string();
+        }
+
+        // Verify the DLL file exists
+        if (!std::filesystem::exists(dllPath)) {
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("DLL file not found: " + dllPath);
+            return r;
+        }
+
+        // Open target process
+        HANDLE hProcess = OpenProcess(
+            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+            PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+            FALSE, pid);
+        if (!hProcess) {
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("Cannot open process (PID " + std::to_string(pid) + "). Access denied or process not found.");
+            return r;
+        }
+
+        // Allocate memory in target process for the DLL path
+        size_t pathLen = dllPath.size() + 1;
+        LPVOID remoteMem = VirtualAllocEx(hProcess, NULL, pathLen,
+            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!remoteMem) {
+            CloseHandle(hProcess);
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("VirtualAllocEx failed");
+            return r;
+        }
+
+        // Write DLL path to target process memory
+        if (!WriteProcessMemory(hProcess, remoteMem, dllPath.c_str(), pathLen, NULL)) {
+            VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+            CloseHandle(hProcess);
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("WriteProcessMemory failed");
+            return r;
+        }
+
+        // Get LoadLibraryA address (same across processes)
+        HMODULE hKernel32 = GetModuleHandleA("kernel32.dll");
+        FARPROC loadLibAddr = GetProcAddress(hKernel32, "LoadLibraryA");
+        if (!loadLibAddr) {
+            VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+            CloseHandle(hProcess);
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("Cannot find LoadLibraryA");
+            return r;
+        }
+
+        // Create remote thread in target process calling LoadLibraryA(dllPath)
+        HANDLE hThread = CreateRemoteThread(hProcess, NULL, 0,
+            (LPTHREAD_START_ROUTINE)loadLibAddr, remoteMem, 0, NULL);
+        if (!hThread) {
+            VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+            CloseHandle(hProcess);
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("CreateRemoteThread failed. Error: " + std::to_string(GetLastError()));
+            return r;
+        }
+
+        // Wait for thread completion
+        WaitForSingleObject(hThread, 5000);
+
+        // Check if DLL was loaded successfully
+        DWORD exitCode = 0;
+        GetExitCodeThread(hThread, &exitCode);
+
+        // Clean up
+        VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+        CloseHandle(hThread);
+        CloseHandle(hProcess);
+
+        auto r = Value::makeObject();
+        r->objectValue["success"] = Value::makeBool(exitCode != 0);
+        r->objectValue["moduleHandle"] = Value::makeInt((int64_t)exitCode);
+        if (exitCode == 0) {
+            r->objectValue["error"] = Value::makeString("LoadLibraryA returned NULL — DLL may have failed to load");
+        }
+        return r;
+    });
+
+    // dll.injectByName(processName, dllPath) -> {success, pid, error?}
+    // Find process by name, then inject
+    defFn(mod, "injectByName", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) {
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("Usage: dll.injectByName(processName, dllPath)");
+            return r;
+        }
+
+        std::string targetName = args[0]->toString();
+        std::string dllPath = args[1]->toString();
+
+        // Resolve to absolute path
+        if (!std::filesystem::path(dllPath).is_absolute()) {
+            dllPath = std::filesystem::absolute(dllPath).string();
+        }
+
+        // Find the process
+        std::string targetLower = targetName;
+        std::transform(targetLower.begin(), targetLower.end(), targetLower.begin(), ::tolower);
+
+        DWORD foundPid = 0;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32 pe;
+            pe.dwSize = sizeof(pe);
+            if (Process32First(snap, &pe)) {
+                do {
+                    std::string exeName(pe.szExeFile);
+                    std::string exeLower = exeName;
+                    std::transform(exeLower.begin(), exeLower.end(), exeLower.begin(), ::tolower);
+                    if (exeLower == targetLower) {
+                        foundPid = pe.th32ProcessID;
+                        break;
+                    }
+                } while (Process32Next(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+
+        if (foundPid == 0) {
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("Process not found: " + targetName);
+            return r;
+        }
+
+        // Delegate to inject logic
+        auto injectArgs = std::vector<ValuePtr>{Value::makeInt((int64_t)foundPid), Value::makeString(dllPath)};
+        // Inline inject — replicate the logic
+        HANDLE hProcess = OpenProcess(
+            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+            PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+            FALSE, foundPid);
+        if (!hProcess) {
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["pid"] = Value::makeInt((int64_t)foundPid);
+            r->objectValue["error"] = Value::makeString("Cannot open process");
+            return r;
+        }
+
+        size_t pathLen = dllPath.size() + 1;
+        LPVOID remoteMem = VirtualAllocEx(hProcess, NULL, pathLen, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!remoteMem) { CloseHandle(hProcess); auto r = Value::makeObject(); r->objectValue["success"] = Value::makeBool(false); r->objectValue["error"] = Value::makeString("VirtualAllocEx failed"); return r; }
+
+        WriteProcessMemory(hProcess, remoteMem, dllPath.c_str(), pathLen, NULL);
+
+        HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+        FARPROC llAddr = GetProcAddress(hK32, "LoadLibraryA");
+
+        HANDLE hThread = CreateRemoteThread(hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)llAddr, remoteMem, 0, NULL);
+        if (!hThread) {
+            VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+            CloseHandle(hProcess);
+            auto r = Value::makeObject();
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["pid"] = Value::makeInt((int64_t)foundPid);
+            r->objectValue["error"] = Value::makeString("CreateRemoteThread failed");
+            return r;
+        }
+
+        WaitForSingleObject(hThread, 5000);
+        DWORD exitCode = 0;
+        GetExitCodeThread(hThread, &exitCode);
+
+        VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+        CloseHandle(hThread);
+        CloseHandle(hProcess);
+
+        auto r = Value::makeObject();
+        r->objectValue["success"] = Value::makeBool(exitCode != 0);
+        r->objectValue["pid"] = Value::makeInt((int64_t)foundPid);
+        r->objectValue["moduleHandle"] = Value::makeInt((int64_t)exitCode);
+        return r;
+    });
+
+    // dll.load(dllPath) -> {handle, error?}
+    // Load a DLL into the current process
+    defFn(mod, "load", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        std::string dllPath = args[0]->toString();
+        HMODULE hMod = LoadLibraryA(dllPath.c_str());
+        auto r = Value::makeObject();
+        if (hMod) {
+            r->objectValue["handle"] = Value::makeInt((int64_t)(uintptr_t)hMod);
+            r->objectValue["success"] = Value::makeBool(true);
+        } else {
+            r->objectValue["handle"] = Value::makeInt(0);
+            r->objectValue["success"] = Value::makeBool(false);
+            r->objectValue["error"] = Value::makeString("LoadLibrary failed. Error: " + std::to_string(GetLastError()));
+        }
+        return r;
+    });
+
+    // dll.unload(handle) -> bool
+    defFn(mod, "unload", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeBool(false);
+        HMODULE hMod = (HMODULE)(uintptr_t)args[0]->toInt();
+        return Value::makeBool(FreeLibrary(hMod) != 0);
+    });
+
+    // dll.getProc(handle, funcName) -> address (int) or null
+    defFn(mod, "getProc", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) return Value::makeNull();
+        HMODULE hMod = (HMODULE)(uintptr_t)args[0]->toInt();
+        std::string funcName = args[1]->toString();
+        FARPROC addr = GetProcAddress(hMod, funcName.c_str());
+        if (addr) return Value::makeInt((int64_t)(uintptr_t)addr);
+        return Value::makeNull();
+    });
+
+#else
+    // Stub for non-Windows platforms
+    defFn(mod, "findProcess", [](std::vector<ValuePtr>) -> ValuePtr {
+        return Value::makeNull();
+    });
+    defFn(mod, "inject", [](std::vector<ValuePtr>) -> ValuePtr {
+        auto r = Value::makeObject();
+        r->objectValue["success"] = Value::makeBool(false);
+        r->objectValue["error"] = Value::makeString("DLL injection is only supported on Windows");
+        return r;
+    });
+#endif
+
+    env->define("dll", mod);
+}
+
+// ==================== 4c. gui module (Windows: native, others: stub) ====================
+// Provides GUI dialogs: messageBox, inputBox, fileDialog, folderDialog, notification
+{
+    auto mod = makeModule();
+
+#ifdef _WIN32
+    // gui.messageBox(text, title?, type?) -> int
+    // type: "ok" (default), "okcancel", "yesno", "yesnocancel", "retrycancel", "abortretryignore"
+    // Returns: 1=OK, 2=Cancel, 6=Yes, 7=No, 3=Abort, 4=Retry, 5=Ignore
+    defFn(mod, "messageBox", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeInt(0);
+        std::string text = args[0]->toString();
+        std::string title = args.size() > 1 ? args[1]->toString() : "Versscript";
+        std::string typeStr = args.size() > 2 ? args[2]->toString() : "ok";
+        std::string iconStr = args.size() > 3 ? args[3]->toString() : "";
+
+        UINT flags = 0;
+        if (typeStr == "okcancel") flags = MB_OKCANCEL;
+        else if (typeStr == "yesno") flags = MB_YESNO;
+        else if (typeStr == "yesnocancel") flags = MB_YESNOCANCEL;
+        else if (typeStr == "retrycancel") flags = MB_RETRYCANCEL;
+        else if (typeStr == "abortretryignore") flags = MB_ABORTRETRYIGNORE;
+        else flags = MB_OK;
+
+        if (iconStr == "info") flags |= MB_ICONINFORMATION;
+        else if (iconStr == "warning") flags |= MB_ICONWARNING;
+        else if (iconStr == "error") flags |= MB_ICONERROR;
+        else if (iconStr == "question") flags |= MB_ICONQUESTION;
+
+        int result = MessageBoxA(NULL, text.c_str(), title.c_str(), flags);
+        return Value::makeInt(result);
+    });
+
+    // gui.confirm(text, title?) -> bool
+    defFn(mod, "confirm", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeBool(false);
+        std::string text = args[0]->toString();
+        std::string title = args.size() > 1 ? args[1]->toString() : "Confirm";
+        int result = MessageBoxA(NULL, text.c_str(), title.c_str(), MB_YESNO | MB_ICONQUESTION);
+        return Value::makeBool(result == IDYES);
+    });
+
+    // gui.alert(text, title?) -> null
+    defFn(mod, "alert", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        std::string text = args[0]->toString();
+        std::string title = args.size() > 1 ? args[1]->toString() : "Alert";
+        MessageBoxA(NULL, text.c_str(), title.c_str(), MB_OK | MB_ICONINFORMATION);
+        return Value::makeNull();
+    });
+
+    // gui.error(text, title?) -> null
+    defFn(mod, "error", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        std::string text = args[0]->toString();
+        std::string title = args.size() > 1 ? args[1]->toString() : "Error";
+        MessageBoxA(NULL, text.c_str(), title.c_str(), MB_OK | MB_ICONERROR);
+        return Value::makeNull();
+    });
+
+    // gui.inputBox(prompt, title?, defaultValue?) -> string or null (cancelled)
+    // Uses a Visual Basic-style input box via PowerShell since Win32 has no native input dialog
+    defFn(mod, "inputBox", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) return Value::makeNull();
+        std::string prompt = args[0]->toString();
+        std::string title = args.size() > 1 ? args[1]->toString() : "Input";
+        std::string defaultVal = args.size() > 2 ? args[2]->toString() : "";
+
+        // Escape single quotes for PowerShell
+        auto escape = [](const std::string& s) {
+            std::string out;
+            for (char c : s) {
+                if (c == '\'') out += "''";
+                else out += c;
+            }
+            return out;
+        };
+
+        std::string cmd = "powershell -NoProfile -Command \""
+            "Add-Type -AssemblyName Microsoft.VisualBasic; "
+            "[Microsoft.VisualBasic.Interaction]::InputBox('"
+            + escape(prompt) + "', '"
+            + escape(title) + "', '"
+            + escape(defaultVal) + "')\"";
+
+        FILE* pipe = _popen(cmd.c_str(), "r");
+        if (!pipe) return Value::makeNull();
+
+        std::string result;
+        char buffer[256];
+        while (fgets(buffer, sizeof(buffer), pipe)) {
+            result += buffer;
+        }
+        int exitCode = _pclose(pipe);
+
+        // Trim trailing newline
+        while (!result.empty() && (result.back() == '\n' || result.back() == '\r'))
+            result.pop_back();
+
+        // Empty result means user cancelled
+        if (result.empty() && exitCode != 0) return Value::makeNull();
+        return Value::makeString(result);
+    });
+
+    // gui.fileDialog(title?, filter?, initialDir?) -> string (path) or null
+    // filter format: "Description|*.ext|Description2|*.ext2"
+    defFn(mod, "fileDialog", [](std::vector<ValuePtr> args) -> ValuePtr {
+        std::string title = args.size() > 0 ? args[0]->toString() : "Open File";
+        std::string filter = args.size() > 1 ? args[1]->toString() : "All Files|*.*";
+        std::string initialDir = args.size() > 2 ? args[2]->toString() : "";
+
+        // Convert pipe-separated filter to double-null-terminated format
+        std::string filterBuf = filter;
+        for (auto& c : filterBuf) {
+            if (c == '|') c = '\0';
+        }
+        filterBuf.push_back('\0');
+        filterBuf.push_back('\0');
+
+        char filename[MAX_PATH] = {0};
+
+        OPENFILENAMEA ofn = {};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = NULL;
+        ofn.lpstrFilter = filterBuf.c_str();
+        ofn.lpstrFile = filename;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrTitle = title.c_str();
+        ofn.lpstrInitialDir = initialDir.empty() ? NULL : initialDir.c_str();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        if (GetOpenFileNameA(&ofn)) {
+            return Value::makeString(filename);
+        }
+        return Value::makeNull();
+    });
+
+    // gui.saveDialog(title?, filter?, initialDir?, defaultName?) -> string or null
+    defFn(mod, "saveDialog", [](std::vector<ValuePtr> args) -> ValuePtr {
+        std::string title = args.size() > 0 ? args[0]->toString() : "Save File";
+        std::string filter = args.size() > 1 ? args[1]->toString() : "All Files|*.*";
+        std::string initialDir = args.size() > 2 ? args[2]->toString() : "";
+        std::string defaultName = args.size() > 3 ? args[3]->toString() : "";
+
+        std::string filterBuf = filter;
+        for (auto& c : filterBuf) {
+            if (c == '|') c = '\0';
+        }
+        filterBuf.push_back('\0');
+        filterBuf.push_back('\0');
+
+        char filename[MAX_PATH] = {0};
+        if (!defaultName.empty()) {
+            strncpy(filename, defaultName.c_str(), MAX_PATH - 1);
+        }
+
+        OPENFILENAMEA ofn = {};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = NULL;
+        ofn.lpstrFilter = filterBuf.c_str();
+        ofn.lpstrFile = filename;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrTitle = title.c_str();
+        ofn.lpstrInitialDir = initialDir.empty() ? NULL : initialDir.c_str();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+
+        if (GetSaveFileNameA(&ofn)) {
+            return Value::makeString(filename);
+        }
+        return Value::makeNull();
+    });
+
+    // gui.folderDialog(title?) -> string or null
+    defFn(mod, "folderDialog", [](std::vector<ValuePtr> args) -> ValuePtr {
+        std::string title = args.size() > 0 ? args[0]->toString() : "Select Folder";
+
+        BROWSEINFOA bi = {};
+        bi.hwndOwner = NULL;
+        bi.lpszTitle = title.c_str();
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+
+        LPITEMIDLIST pidl = SHBrowseForFolderA(&bi);
+        if (pidl) {
+            char path[MAX_PATH];
+            if (SHGetPathFromIDListA(pidl, path)) {
+                CoTaskMemFree(pidl);
+                return Value::makeString(path);
+            }
+            CoTaskMemFree(pidl);
+        }
+        return Value::makeNull();
+    });
+
+    // gui.notification(title, message, timeout_ms?) -> bool
+    defFn(mod, "notification", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) return Value::makeBool(false);
+        std::string title = args[0]->toString();
+        std::string message = args[1]->toString();
+        int timeout = args.size() > 2 ? (int)args[2]->toInt() : 5000;
+
+        // Use PowerShell for balloon notification
+        auto escape = [](const std::string& s) {
+            std::string out;
+            for (char c : s) {
+                if (c == '\'') out += "''";
+                else if (c == '"') out += "`\"";
+                else out += c;
+            }
+            return out;
+        };
+
+        std::string cmd = "powershell -NoProfile -Command \""
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$n = New-Object System.Windows.Forms.NotifyIcon; "
+            "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+            "$n.Visible = $true; "
+            "$n.ShowBalloonTip(" + std::to_string(timeout) + ", '"
+            + escape(title) + "', '" + escape(message) + "', 'Info'); "
+            "Start-Sleep -Milliseconds " + std::to_string(timeout) + "; "
+            "$n.Dispose()\"";
+
+        int result = system(cmd.c_str());
+        return Value::makeBool(result == 0);
+    });
+
+    // gui.listDialog(title, items[]) -> selected index or -1
+    defFn(mod, "listDialog", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) return Value::makeInt(-1);
+        std::string title = args[0]->toString();
+
+        // Build items string for PowerShell
+        std::string items;
+        if (args[1]->type == ValueType::ARRAY) {
+            for (size_t i = 0; i < args[1]->arrayValue.size(); i++) {
+                if (i > 0) items += "|";
+                items += args[1]->arrayValue[i]->toString();
+            }
+        }
+
+        auto escape = [](const std::string& s) {
+            std::string out;
+            for (char c : s) {
+                if (c == '\'') out += "''";
+                else out += c;
+            }
+            return out;
+        };
+
+        // Use PowerShell ListBox dialog
+        std::string cmd = "powershell -NoProfile -Command \""
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "Add-Type -AssemblyName System.Drawing; "
+            "$form = New-Object System.Windows.Forms.Form; "
+            "$form.Text = '" + escape(title) + "'; "
+            "$form.Size = New-Object System.Drawing.Size(350,400); "
+            "$form.StartPosition = 'CenterScreen'; "
+            "$form.FormBorderStyle = 'FixedDialog'; "
+            "$form.MaximizeBox = $false; "
+            "$lb = New-Object System.Windows.Forms.ListBox; "
+            "$lb.Location = New-Object System.Drawing.Point(10,10); "
+            "$lb.Size = New-Object System.Drawing.Size(310,300); "
+            "$lb.Font = New-Object System.Drawing.Font('Consolas',10); "
+            "$items = '" + escape(items) + "' -split '\\|'; "
+            "foreach($i in $items){$lb.Items.Add($i)}; "
+            "$ok = New-Object System.Windows.Forms.Button; "
+            "$ok.Location = New-Object System.Drawing.Point(120,320); "
+            "$ok.Size = New-Object System.Drawing.Size(100,30); "
+            "$ok.Text = 'Select'; "
+            "$ok.DialogResult = 'OK'; "
+            "$form.Controls.Add($lb); "
+            "$form.Controls.Add($ok); "
+            "$form.AcceptButton = $ok; "
+            "if($form.ShowDialog() -eq 'OK' -and $lb.SelectedIndex -ge 0){"
+            "Write-Output $lb.SelectedIndex}else{Write-Output -1}\"";
+
+        FILE* pipe = _popen(cmd.c_str(), "r");
+        if (!pipe) return Value::makeInt(-1);
+
+        std::string result;
+        char buffer[64];
+        while (fgets(buffer, sizeof(buffer), pipe)) {
+            result += buffer;
+        }
+        _pclose(pipe);
+
+        // Trim
+        while (!result.empty() && (result.back() == '\n' || result.back() == '\r'))
+            result.pop_back();
+
+        try { return Value::makeInt(std::stoi(result)); }
+        catch (...) { return Value::makeInt(-1); }
+    });
+
+#else
+    // Non-Windows stubs — console fallbacks
+    defFn(mod, "messageBox", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (!args.empty()) std::cout << "[GUI] " << args[0]->toString() << std::endl;
+        return Value::makeInt(1);
+    });
+    defFn(mod, "confirm", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (!args.empty()) std::cout << "[GUI] " << args[0]->toString() << " (y/n): ";
+        std::string answer; std::getline(std::cin, answer);
+        return Value::makeBool(answer == "y" || answer == "Y");
+    });
+    defFn(mod, "alert", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (!args.empty()) std::cout << "[GUI] " << args[0]->toString() << std::endl;
+        return Value::makeNull();
+    });
+    defFn(mod, "error", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (!args.empty()) std::cerr << "[ERROR] " << args[0]->toString() << std::endl;
+        return Value::makeNull();
+    });
+    defFn(mod, "inputBox", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (!args.empty()) std::cout << args[0]->toString() << ": ";
+        std::string answer; std::getline(std::cin, answer);
+        return Value::makeString(answer);
+    });
+    defFn(mod, "fileDialog", [](std::vector<ValuePtr>) -> ValuePtr {
+        std::cout << "Enter file path: "; std::string p; std::getline(std::cin, p);
+        return p.empty() ? Value::makeNull() : Value::makeString(p);
+    });
+    defFn(mod, "saveDialog", [](std::vector<ValuePtr>) -> ValuePtr {
+        std::cout << "Enter save path: "; std::string p; std::getline(std::cin, p);
+        return p.empty() ? Value::makeNull() : Value::makeString(p);
+    });
+    defFn(mod, "folderDialog", [](std::vector<ValuePtr>) -> ValuePtr {
+        std::cout << "Enter folder path: "; std::string p; std::getline(std::cin, p);
+        return p.empty() ? Value::makeNull() : Value::makeString(p);
+    });
+    defFn(mod, "notification", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() >= 2) std::cout << "[Notification] " << args[0]->toString() << ": " << args[1]->toString() << std::endl;
+        return Value::makeBool(true);
+    });
+    defFn(mod, "listDialog", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() >= 2 && args[1]->type == ValueType::ARRAY) {
+            for (size_t i = 0; i < args[1]->arrayValue.size(); i++)
+                std::cout << "[" << i << "] " << args[1]->arrayValue[i]->toString() << std::endl;
+            std::cout << "Select index: "; std::string s; std::getline(std::cin, s);
+            try { return Value::makeInt(std::stoi(s)); } catch(...) {}
+        }
+        return Value::makeInt(-1);
+    });
+#endif
+
+    env->define("gui", mod);
 }
 
 // ==================== 5. time module ====================
@@ -1374,7 +2072,7 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     defFn(mod, "count", [](std::vector<ValuePtr> args) -> ValuePtr {
         std::string s = args[0]->toString(), sub = args[1]->toString();
         int count = 0; size_t pos = 0;
-        while ((pos = s.find(sub, pos)) != std::string::npos) { count++; pos += sub.size(); }
+        while (!sub.empty() && (pos = s.find(sub, pos)) != std::string::npos) { count++; pos += sub.size(); }
         return Value::makeInt(count);
     });
     defFn(mod, "words", [](std::vector<ValuePtr> args) -> ValuePtr {
@@ -1410,9 +2108,12 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         if (args[1]->type == ValueType::OBJECT) {
             for (auto& [k, v] : args[1]->objectValue) {
                 std::string placeholder = "{{" + k + "}}";
-                size_t pos;
-                while ((pos = tmpl.find(placeholder)) != std::string::npos)
-                    tmpl.replace(pos, placeholder.size(), v->toString());
+                size_t pos = 0;
+                const std::string val_ = v->toString();
+                while ((pos = tmpl.find(placeholder, pos)) != std::string::npos) {
+                    tmpl.replace(pos, placeholder.size(), val_);
+                    pos += val_.size();   // never re-scan the inserted text
+                }
             }
         }
         return Value::makeString(tmpl);
@@ -1495,7 +2196,7 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         std::string s = args[0]->toString();
         auto rep = [&s](const std::string& from, const std::string& to) {
             size_t pos = 0;
-            while ((pos = s.find(from, pos)) != std::string::npos) { s.replace(pos, from.size(), to); pos += to.size(); }
+            while (!from.empty() && (pos = s.find(from, pos)) != std::string::npos) { s.replace(pos, from.size(), to); pos += to.size(); }
         };
         rep("&lt;", "<"); rep("&gt;", ">"); rep("&amp;", "&"); rep("&quot;", "\""); rep("&#39;", "'");
         return Value::makeString(s);
@@ -1574,9 +2275,12 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         if (args[1]->type == ValueType::OBJECT) {
             for (auto& [k, v] : args[1]->objectValue) {
                 std::string ph = "{{" + k + "}}";
-                size_t pos;
-                while ((pos = tmpl.find(ph)) != std::string::npos)
-                    tmpl.replace(pos, ph.size(), v->toString());
+                size_t pos = 0;
+                const std::string val_ = v->toString();
+                while ((pos = tmpl.find(ph, pos)) != std::string::npos) {
+                    tmpl.replace(pos, ph.size(), val_);
+                    pos += val_.size();   // never re-scan the inserted text
+                }
             }
         }
         return Value::makeString(tmpl);
@@ -1589,9 +2293,12 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         if (args[1]->type == ValueType::OBJECT) {
             for (auto& [k, v] : args[1]->objectValue) {
                 std::string ph = "{{" + k + "}}";
-                size_t pos;
-                while ((pos = tmpl.find(ph)) != std::string::npos)
-                    tmpl.replace(pos, ph.size(), v->toString());
+                size_t pos = 0;
+                const std::string val_ = v->toString();
+                while ((pos = tmpl.find(ph, pos)) != std::string::npos) {
+                    tmpl.replace(pos, ph.size(), val_);
+                    pos += val_.size();   // never re-scan the inserted text
+                }
             }
         }
         return Value::makeString(tmpl);
@@ -4252,7 +4959,7 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         std::string s = args[0]->toString();
         auto replaceAll = [](std::string& str, const std::string& from, const std::string& to) {
             size_t pos = 0;
-            while ((pos = str.find(from, pos)) != std::string::npos) {
+            while (!from.empty() && (pos = str.find(from, pos)) != std::string::npos) {
                 str.replace(pos, from.length(), to);
                 pos += to.length();
             }
@@ -4404,9 +5111,12 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         if (args[1]->type == ValueType::OBJECT) {
             for (auto& [k, v] : args[1]->objectValue) {
                 std::string placeholder = "{{" + k + "}}";
-                size_t pos;
-                while ((pos = tmpl.find(placeholder)) != std::string::npos)
-                    tmpl.replace(pos, placeholder.size(), v->toString());
+                size_t pos = 0;
+                const std::string val_ = v->toString();
+                while ((pos = tmpl.find(placeholder, pos)) != std::string::npos) {
+                    tmpl.replace(pos, placeholder.size(), val_);
+                    pos += val_.size();   // never re-scan the inserted text
+                }
             }
         }
         return Value::makeString(tmpl);

@@ -256,6 +256,7 @@ ValuePtr ModuleLoader::loadModule(const std::string& name, std::shared_ptr<Envir
         "security", "ecs", "entity", "screen", "display",
         "define", "typedef", "types",
         "ram", "memory",
+        "dll", "injection", "gui",
         "css", "js", "javascript", "cpp", "native",
         "obfuscate", "obf",
         "compiler", "lexer", "parser", "codegen", "language",
@@ -2467,7 +2468,7 @@ void ModuleLoader::registerFileModule(std::shared_ptr<Environment> env) {
             fin.close();
             size_t pos = 0;
             int count = 0;
-            while ((pos = content.find(search, pos)) != std::string::npos) {
+            while (!search.empty() && (pos = content.find(search, pos)) != std::string::npos) {
                 content.replace(pos, search.length(), rep);
                 pos += rep.length();
                 count++;
@@ -2609,7 +2610,7 @@ void ModuleLoader::registerFileModule(std::shared_ptr<Environment> env) {
             std::string search = args[1]->toString();
             std::string rep = args[2]->toString();
             size_t pos = 0; int count = 0;
-            while ((pos = content.find(search, pos)) != std::string::npos) {
+            while (!search.empty() && (pos = content.find(search, pos)) != std::string::npos) {
                 content.replace(pos, search.length(), rep);
                 pos += rep.length();
                 count++;
@@ -2965,7 +2966,7 @@ void ModuleLoader::registerCodeModule(std::shared_ptr<Environment> env) {
             fin.close();
             size_t pos = 0;
             int count = 0;
-            while ((pos = content.find(oldName, pos)) != std::string::npos) {
+            while (!oldName.empty() && (pos = content.find(oldName, pos)) != std::string::npos) {
                 // Check word boundaries
                 bool leftOk = (pos == 0 || !std::isalnum(content[pos-1]));
                 bool rightOk = (pos + oldName.size() >= content.size() || !std::isalnum(content[pos + oldName.size()]));
@@ -5660,7 +5661,9 @@ static ValuePtr makeControlObj(HWND parent, HWND ctrl, int id) {
 #endif
 
 void ModuleLoader::registerGuiModule(std::shared_ptr<Environment> env) {
-    auto gui = Value::makeObject();
+    // Merge with existing gui module (dialog functions from extended_modules)
+    auto existingGui = env->get("gui");
+    auto gui = existingGui ? existingGui : Value::makeObject();
     auto rt = runtime_;
 
 #ifdef _WIN32

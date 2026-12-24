@@ -1,4 +1,5 @@
 #include "lexer.h"
+#include <sstream>
 #include <stdexcept>
 #include <algorithm>
 #include <cctype>
@@ -62,7 +63,13 @@ void Lexer::setCommentMode(const std::string& mode) {
 
     std::string lower = mode;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    
+    autoMode_ = (lower == "auto");
+    if (autoMode_ || lower == "versscript") {
+        commentPrefix_ = "//"; blockCommentStart_ = "/*"; blockCommentEnd_ = "*/";
+        return;
+    }
+    if (lower == "hash") lower = "python";
+
     auto it = modes.find(lower);
     if (it != modes.end()) {
         commentPrefix_ = std::get<0>(it->second);
@@ -107,7 +114,30 @@ void Lexer::skipWhitespace() {
     }
 }
 
+bool Lexer::atLineStart() const {
+    size_t i = pos_;
+    while (i > 0) {
+        char ch = source_[i - 1];
+        if (ch == '\n') return true;
+        if (ch != ' ' && ch != '\t') return false;
+        --i;
+    }
+    return true;
+}
+
 bool Lexer::matchComment() {
+    if (autoMode_) {
+        char c0 = current();
+        if (c0 == '#') {
+            bool shebang = (pos_ <= 3 && peek() == '!');
+            if (!shebang && autoStyle_.empty()) { autoStyle_ = "#"; autoLine_ = line_; }
+            return true;
+        }
+        if (c0 == '-' && peek() == '-' && (peek(2) == ' ' || peek(2) == '[' || peek(2) == '\n' || peek(2) == '\r') && atLineStart()) {
+            if (autoStyle_.empty()) { autoStyle_ = "--"; autoLine_ = line_; }
+            return true;
+        }
+    }
     // Check line comment prefix
     if (!commentPrefix_.empty()) {
         bool match = true;
@@ -131,6 +161,10 @@ bool Lexer::matchComment() {
 }
 
 void Lexer::skipComment() {
+    if (autoMode_ && (current() == '#' || (current() == '-' && peek() == '-'))) {
+        while (!isAtEnd() && current() != '\n') advance();
+        return;
+    }
     // Check for block comment first
     if (!blockCommentStart_.empty()) {
         bool isBlock = true;
@@ -257,6 +291,42 @@ Token Lexer::readSettingsBlock() {
         content += advance();
     }
     if (!isAtEnd()) advance(); // skip >
+
+    // Block form:
+    //   <settings:>
+    //       name = "My Script"
+    //       strictMode = true      // comments are fine
+    //   </settings:>
+    std::string after = content.substr(content.find(':') + 1);
+    if (after.find_first_not_of(" \t") == std::string::npos) {
+        size_t endPos = source_.find("</settings", pos_);
+        if (endPos != std::string::npos) {
+            std::string body = source_.substr(pos_, endPos - pos_);
+            std::string joined = "settings:";
+            std::istringstream lines(body);
+            std::string ln;
+            bool first = true;
+            while (std::getline(lines, ln)) {
+                for (const char* cm : {"//", "#", "\xC2\xA7"}) {
+                    size_t c = ln.find(cm);
+                    if (c != std::string::npos && ln.find('"') > c) ln = ln.substr(0, c);
+                }
+                size_t a = ln.find_first_not_of(" \t\r");
+                if (a == std::string::npos) continue;
+                size_t b = ln.find_last_not_of(" \t\r,;");
+                ln = ln.substr(a, b - a + 1);
+                if (ln.find('=') == std::string::npos && ln.find(':') == std::string::npos) continue;
+                if (!first) joined += '\x1F';
+                joined += ln;
+                first = false;
+            }
+            // consume the body and the closing tag, keeping line numbers right
+            while (pos_ < endPos) advance();
+            while (!isAtEnd() && current() != '>') advance();
+            if (!isAtEnd()) advance();
+            return Token(TokenType::SETTINGS_OPEN, joined, startLine, startCol, filename_);
+        }
+    }
     return Token(TokenType::SETTINGS_OPEN, content, startLine, startCol, filename_);
 }
 
@@ -290,7 +360,7 @@ std::vector<Token> Lexer::tokenize() {
             if (cmPos == std::string::npos) cmPos = valLower.find("commentmode=");
             if (cmPos != std::string::npos) {
                 size_t start = cmPos + 12;
-                size_t end = val.find_first_of(",> \t\n\r", start);
+                size_t end = val.find_first_of(std::string(",> \t\n\r") + '\x1F', start);
                 if (end == std::string::npos) end = val.size();
                 std::string mode = val.substr(start, end - start);
                 // Trim
@@ -347,11 +417,13 @@ std::vector<Token> Lexer::tokenize() {
                 continue;
             case '%':
                 advance();
-                tokens.push_back(Token(TokenType::PERCENT, "%", startLine, startCol, filename_));
+                if (current() == '=') { advance(); tokens.push_back(Token(TokenType::PERCENT_ASSIGN, "%=", startLine, startCol, filename_)); }
+                else tokens.push_back(Token(TokenType::PERCENT, "%", startLine, startCol, filename_));
                 continue;
             case '=':
                 advance();
                 if (current() == '=') { advance(); tokens.push_back(Token(TokenType::EQUAL, "==", startLine, startCol, filename_)); }
+                else if (current() == '>') { advance(); tokens.push_back(Token(TokenType::FAT_ARROW, "=>", startLine, startCol, filename_)); }
                 else { tokens.push_back(Token(TokenType::ASSIGN, "=", startLine, startCol, filename_)); }
                 continue;
             case '!':

@@ -1,4 +1,5 @@
 #pragma once
+#include <initializer_list>
 #include <string>
 #include <vector>
 #include <memory>
@@ -45,6 +46,68 @@ struct ClassDef {
     std::unordered_map<std::string, std::string> methodAccess;
 };
 
+// A std::unordered_map that allocates nothing until it is first written.
+// Every Value carries two maps (objectValue, properties); with MSVC an empty
+// unordered_map still allocates a sentinel node and a bucket array, so each
+// temporary integer cost five heap allocations. Mutating accessors allocate,
+// read-only ones on an empty map use a shared static empty map.
+template <class K, class V>
+class LazyMap {
+public:
+    using Map = std::unordered_map<K, V>;
+    using iterator = typename Map::iterator;
+    using const_iterator = typename Map::const_iterator;
+    using key_type = K;
+    using mapped_type = V;
+    using value_type = typename Map::value_type;
+    using size_type = typename Map::size_type;
+
+    LazyMap() = default;
+    LazyMap(const LazyMap& o) : m_(o.m_ ? std::make_unique<Map>(*o.m_) : nullptr) {}
+    LazyMap(LazyMap&&) noexcept = default;
+    LazyMap(const Map& m) : m_(m.empty() ? nullptr : std::make_unique<Map>(m)) {}
+    LazyMap(Map&& m) : m_(m.empty() ? nullptr : std::make_unique<Map>(std::move(m))) {}
+    LazyMap(std::initializer_list<value_type> il) : m_(il.size() ? std::make_unique<Map>(il) : nullptr) {}
+    LazyMap& operator=(const LazyMap& o) { if (this != &o) m_ = o.m_ ? std::make_unique<Map>(*o.m_) : nullptr; return *this; }
+    LazyMap& operator=(LazyMap&&) noexcept = default;
+    LazyMap& operator=(const Map& m) { m_ = m.empty() ? nullptr : std::make_unique<Map>(m); return *this; }
+    LazyMap& operator=(Map&& m) { m_ = m.empty() ? nullptr : std::make_unique<Map>(std::move(m)); return *this; }
+
+    Map& get() { if (!m_) m_ = std::make_unique<Map>(); return *m_; }
+    const Map& get() const { return m_ ? *m_ : emptyMap(); }
+    operator Map&() { return get(); }
+    operator const Map&() const { return get(); }
+
+    V& operator[](const K& k) { return get()[k]; }
+    V& at(const K& k) { return get().at(k); }
+    const V& at(const K& k) const { return get().at(k); }
+    size_type count(const K& k) const { return m_ ? m_->count(k) : 0; }
+    bool contains(const K& k) const { return m_ && m_->count(k) > 0; }
+    size_type size() const { return m_ ? m_->size() : 0; }
+    bool empty() const { return !m_ || m_->empty(); }
+    void clear() { if (m_) m_->clear(); }
+    size_type erase(const K& k) { return m_ ? m_->erase(k) : 0; }
+    iterator erase(const_iterator it) { return get().erase(it); }
+    iterator erase(iterator it) { return get().erase(it); }
+    iterator find(const K& k) { return get().find(k); }
+    const_iterator find(const K& k) const { return get().find(k); }
+    iterator begin() { return get().begin(); }
+    iterator end() { return get().end(); }
+    const_iterator begin() const { return get().begin(); }
+    const_iterator end() const { return get().end(); }
+    const_iterator cbegin() const { return get().cbegin(); }
+    const_iterator cend() const { return get().cend(); }
+    template <class... A> auto emplace(A&&... a) { return get().emplace(std::forward<A>(a)...); }
+    template <class... A> auto insert(A&&... a) { return get().insert(std::forward<A>(a)...); }
+    template <class... A> auto insert_or_assign(A&&... a) { return get().insert_or_assign(std::forward<A>(a)...); }
+    template <class... A> auto try_emplace(A&&... a) { return get().try_emplace(std::forward<A>(a)...); }
+    void reserve(size_type n) { get().reserve(n); }
+
+private:
+    static const Map& emptyMap() { static const Map e; return e; }
+    std::unique_ptr<Map> m_;
+};
+
 struct Value {
     ValueType type;
     
@@ -56,11 +119,12 @@ struct Value {
     
     // Complex values
     std::vector<ValuePtr> arrayValue;
-    std::unordered_map<std::string, ValuePtr> objectValue;
+    LazyMap<std::string, ValuePtr> objectValue;
     
     // Function
     std::string funcName;
     std::vector<std::string> params;
+    std::vector<ASTNodePtr> paramDefaults;
     ASTNodePtr funcBody;
     std::shared_ptr<Environment> closure;
     
@@ -75,7 +139,7 @@ struct Value {
     
     // Instance
     std::string className;
-    std::unordered_map<std::string, ValuePtr> properties;
+    LazyMap<std::string, ValuePtr> properties;
     std::shared_ptr<ClassDef> instanceClass;
     
     // Metadata

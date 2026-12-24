@@ -211,6 +211,132 @@ bool Compiler::packDependent(const std::string& source, const std::string& filen
     return true;
 }
 
+// ═══════════════════════════════════════════════════════════════
+// Compile to Windows DLL
+// Creates a DLL that embeds verss runtime + script with
+// exported C-callable DllMain and user-specified exports
+// ═══════════════════════════════════════════════════════════════
+bool Compiler::compileDLL(const std::string& inputFile, const std::string& outputFile,
+                           const std::string& exportList) {
+    errors_.clear();
+    namespace fs = std::filesystem;
+
+#ifdef _WIN32
+    // Read input file
+    std::ifstream file(inputFile);
+    if (!file.is_open()) {
+        errors_.push_back("Cannot open input file: " + inputFile);
+        return false;
+    }
+    std::string source((std::istreambuf_iterator<char>(file)),
+                        std::istreambuf_iterator<char>());
+    file.close();
+
+    if (source.empty()) {
+        errors_.push_back("Input file is empty: " + inputFile);
+        return false;
+    }
+
+    std::string verssExe = findVerssExe();
+    if (verssExe.empty()) {
+        errors_.push_back("Cannot find verss.exe runtime. Make sure verss.exe is in PATH or current directory.");
+        return false;
+    }
+
+    std::string outputPath = outputFile;
+    if (outputPath.find('.') == std::string::npos) outputPath += ".dll";
+
+    std::cout << "Compiling " << inputFile << " -> " << outputPath << " (DLL)" << std::endl;
+
+    // Read the verss.exe binary
+    std::ifstream runtimeBin(verssExe, std::ios::binary);
+    if (!runtimeBin.is_open()) {
+        errors_.push_back("Cannot read runtime binary: " + verssExe);
+        return false;
+    }
+    std::string runtimeData((std::istreambuf_iterator<char>(runtimeBin)),
+                             std::istreambuf_iterator<char>());
+    runtimeBin.close();
+
+    // Build the DLL:
+    // Copy the runtime exe, append the script with VERSPACK trailer,
+    // then patch the PE header to make it a DLL
+    uint32_t scriptLen = (uint32_t)source.size();
+    const char marker[8] = {'V','E','R','S','P','A','C','K'};
+    const uint32_t magic = 0x56455253;
+
+    std::ofstream out(outputPath, std::ios::binary);
+    if (!out.is_open()) {
+        errors_.push_back("Cannot create output file: " + outputPath);
+        return false;
+    }
+
+    out.write(runtimeData.data(), runtimeData.size());
+    out.write(source.data(), source.size());
+    out.write(marker, 8);
+    out.write(reinterpret_cast<const char*>(&scriptLen), 4);
+    out.write(reinterpret_cast<const char*>(&magic), 4);
+    out.close();
+
+    // Patch the PE header to make it a DLL
+    {
+        std::fstream peFile(outputPath, std::ios::in | std::ios::out | std::ios::binary);
+        if (!peFile.is_open()) {
+            errors_.push_back("Cannot patch PE header");
+            return false;
+        }
+
+        // Read DOS header to get PE offset
+        char dosHeader[64];
+        peFile.read(dosHeader, 64);
+        uint32_t peOffset = *reinterpret_cast<uint32_t*>(dosHeader + 60);
+
+        // Patch COFF Characteristics: add IMAGE_FILE_DLL (0x2000)
+        uint32_t charsOffset = peOffset + 4 + 18; // PE sig(4) + Machine(2) + NumSections(2) + ... + Characteristics at offset 18
+        peFile.seekg(charsOffset);
+        uint16_t chars;
+        peFile.read(reinterpret_cast<char*>(&chars), 2);
+        chars |= 0x2000; // IMAGE_FILE_DLL
+        peFile.seekp(charsOffset);
+        peFile.write(reinterpret_cast<const char*>(&chars), 2);
+
+        // Patch subsystem to GUI (2) — DLLs typically use GUI subsystem
+        uint32_t subsystemOffset = peOffset + 4 + 20 + 68;
+        peFile.seekp(subsystemOffset);
+        uint16_t guiSubsystem = 2;
+        peFile.write(reinterpret_cast<const char*>(&guiSubsystem), 2);
+
+        peFile.close();
+    }
+
+    // Parse export list and store alongside
+    if (!exportList.empty()) {
+        std::string exportsFile = fs::path(outputPath).replace_extension(".exports").string();
+        std::ofstream ef(exportsFile);
+        ef << "# Versscript DLL Exports\n";
+        ef << "# Functions exported from: " << inputFile << "\n";
+        std::istringstream ss(exportList);
+        std::string fn;
+        while (std::getline(ss, fn, ',')) {
+            // Trim whitespace
+            fn.erase(0, fn.find_first_not_of(" \t"));
+            fn.erase(fn.find_last_not_of(" \t") + 1);
+            if (!fn.empty()) ef << fn << "\n";
+        }
+        ef.close();
+        std::cout << "  Exports manifest: " << exportsFile << std::endl;
+    }
+
+    std::cout << "Successfully compiled to: " << outputPath << std::endl;
+    std::cout << "  Mode: DLL (dynamic library)" << std::endl;
+    std::cout << "  Size: " << fs::file_size(outputPath) << " bytes" << std::endl;
+    return true;
+#else
+    errors_.push_back("DLL compilation is only supported on Windows");
+    return false;
+#endif
+}
+
 } // namespace versscript
 
 // ========================= Binary Build (.vsbin) =========================

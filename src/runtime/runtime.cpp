@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include <cctype>
 #include "builtins/builtins.h"
 #include "lexer/lexer.h"
 #include "parser/parser.h"
@@ -15,11 +16,29 @@
 
 namespace versscript {
 
+// ── Control flow without C++ exceptions ─────────────────────────────
+// return / break / continue set a per-thread flag that blocks, loops and
+// calls check after each statement. (Throwing for every `return` was the
+// interpreter's main bottleneck.) Thread-local because `instance` blocks
+// run on their own threads with the same Runtime.
+enum class Ctrl : uint8_t { None, Return, Break, Continue };
+static thread_local Ctrl t_ctrl = Ctrl::None;
+static thread_local ValuePtr t_ret;
+static thread_local std::vector<CallFrame> t_stack;
+static thread_local const Token* t_curTok = nullptr;   // statement being executed
+
+const std::vector<CallFrame>& Runtime::callStack() const { return t_stack; }
+
+static int decodeBinOp(const std::string& op);
+static ValuePtr applyBinOp(int op, const ValuePtr& left, const ValuePtr& right, const std::string& opText);
+static bool valuesEqual(const ValuePtr& left, const ValuePtr& right);
+
 Runtime::Runtime() {
     globalEnv_ = std::make_shared<Environment>();
     modules_.setRuntime(this);
     registerBuiltins();
     registerModuleBuiltins();
+    registerDebugBuiltins();
 }
 
 Runtime::~Runtime() {
@@ -74,28 +93,20 @@ void Runtime::executeFile(const std::string& filename) {
         }
     }
 
+    // CLI overrides win over every config file (they were applied before the
+    // hierarchy was loaded, so re-apply them now).
+    for (auto& [key, val] : cliOverrides_) settings_[key] = val;
+    if (commentMode.empty()) commentMode = getSetting("commentMode");
+
     Lexer lexer(source, filename);
-    if (!commentMode.empty()) {
-        lexer.setCommentMode(commentMode);
-    }
+    lexer.setCommentMode(commentMode.empty() ? "auto" : commentMode);
     auto tokens = lexer.tokenize();
     Parser parser(tokens, filename);
     auto ast = parser.parse();
 
-    // Check for settings block at start of file
-    bool hasSettings = false;
-    if (ast && ast->type == NodeType::PROGRAM) {
-        for (auto& child : ast->children) {
-            if (child->type == NodeType::SETTINGS_DECLARATION) {
-                hasSettings = true;
-                break;
-            }
-        }
-    }
-    if (!hasSettings && projectConfigPath_.empty() && userConfigPath_.empty()) {
-        std::cerr << "WARNING: No <settings:...> block found in " << filename << std::endl;
-        std::cerr << "  Running with default settings. Add a settings block or versscript.vconf" << std::endl;
-    }
+    // Settings are optional: validate what was given, enforce defaults for the
+    // rest and explain it with warnings.
+    enforceSettings(ast, filename, lexer.autoCommentStyle(), lexer.autoCommentLine());
 
     execute(ast);
 }
@@ -422,7 +433,7 @@ void Runtime::loadProjectConfig(const std::string& path) {
     globalEnv_->define("project", project);
 }
 
-ValuePtr Runtime::eval(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::eval(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     if (!node) return Value::makeNone();
     
     sandbox_.incrementOps();
@@ -470,14 +481,18 @@ ValuePtr Runtime::eval(ASTNodePtr node, std::shared_ptr<Environment> env) {
         
         case NodeType::RETURN_STATEMENT: {
             ValuePtr val = node->left ? eval(node->left, env) : Value::makeNone();
-            throw ReturnSignal{val};
+            t_ret = val;
+            t_ctrl = Ctrl::Return;
+            return val;
         }
         
         case NodeType::BREAK_STATEMENT:
-            throw BreakSignal{};
+            t_ctrl = Ctrl::Break;
+            return Value::makeNone();
         
         case NodeType::CONTINUE_STATEMENT:
-            throw ContinueSignal{};
+            t_ctrl = Ctrl::Continue;
+            return Value::makeNone();
         
         case NodeType::THROW_STATEMENT: {
             ValuePtr val = eval(node->left, env);
@@ -526,18 +541,26 @@ ValuePtr Runtime::eval(ASTNodePtr node, std::shared_ptr<Environment> env) {
             return evalOptionalMemberExpr(node, env);
         
         case NodeType::NUMBER_LITERAL: {
-            double val = node->numberValue;
-            if (val == std::floor(val) && std::abs(val) < 1e15) {
-                return Value::makeInt(static_cast<int64_t>(val));
+            // Values are immutable, so a literal's Value is built once and shared.
+            if (!node->cachedValue) {
+                double val = node->numberValue;
+                if (val == std::floor(val) && std::abs(val) < 1e15)
+                    node->cachedValue = Value::makeInt(static_cast<int64_t>(val));
+                else
+                    node->cachedValue = Value::makeFloat(val);
             }
-            return Value::makeFloat(val);
+            return node->cachedValue;
         }
         
         case NodeType::STRING_LITERAL:
-            return Value::makeString(node->stringValue);
+            if (node->opCode < 0) node->opCode = node->stringValue.find("${") != std::string::npos ? 1 : 0;
+            if (node->opCode == 1) return Value::makeString(interpolate(node->stringValue, env));
+            if (!node->cachedValue) node->cachedValue = Value::makeString(node->stringValue);
+            return node->cachedValue;
         
         case NodeType::BOOLEAN_LITERAL:
-            return Value::makeBool(node->boolValue);
+            if (!node->cachedValue) node->cachedValue = Value::makeBool(node->boolValue);
+            return node->cachedValue;
         
         case NodeType::NULL_LITERAL:
             return Value::makeNull();
@@ -545,6 +568,7 @@ ValuePtr Runtime::eval(ASTNodePtr node, std::shared_ptr<Environment> env) {
         case NodeType::IDENTIFIER: {
             ValuePtr val = env->get(node->name);
             if (!val) {
+                if ((val = lazyGlobal(node->name))) return val;
                 throw std::runtime_error("Undefined variable: '" + node->name + "'");
             }
             return val;
@@ -605,16 +629,35 @@ ValuePtr Runtime::eval(ASTNodePtr node, std::shared_ptr<Environment> env) {
     }
 }
 
-ValuePtr Runtime::evalBlock(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalBlock(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr result = Value::makeNone();
-    auto blockEnv = (node->type == NodeType::PROGRAM) ? env : env->createChild();
-    for (auto& child : node->children) {
-        result = eval(child, blockEnv);
+    // Only blocks that declare names get their own scope (saves an
+    // Environment allocation per loop iteration for the common case).
+    auto blockEnv = (node->type == NodeType::PROGRAM || !needsScope(node)) ? env : env->createChild();
+    const bool hooks = trace_ || stepping_ || !breakpoints_.empty();
+    size_t i = 0;
+    const size_t n = node->children.size();
+    try {
+        for (; i < n; ++i) {
+            const auto& child = node->children[i];
+            t_curTok = &child->token;
+            if (hooks) debugHook(child, blockEnv);
+            result = eval(child, blockEnv);
+            if (t_ctrl != Ctrl::None) return result;
+        }
+    } catch (const ScriptError&) {
+        throw;
+    } catch (const ParseError&) {
+        throw;
+    } catch (const std::runtime_error& e) {
+        // Attach the location of the statement that failed (once).
+        const auto& tok = node->children[i < n ? i : n - 1]->token;
+        throw ScriptError(e.what(), tok.filename, tok.line, tok.column, t_stack);
     }
     return result;
 }
 
-ValuePtr Runtime::evalVarDecl(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalVarDecl(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr val = node->left ? eval(node->left, env) : Value::makeNull();
     if (node->type == NodeType::CONST_DECLARATION) {
         env->defineConst(node->name, val);
@@ -624,76 +667,31 @@ ValuePtr Runtime::evalVarDecl(ASTNodePtr node, std::shared_ptr<Environment> env)
     return val;
 }
 
-ValuePtr Runtime::evalAssignment(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalAssignment(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr val = eval(node->right, env);
-    
-    if (node->left->type == NodeType::IDENTIFIER) {
-        env->set(node->left->name, val);
-        // Update file-persistent variable if applicable
-        auto fvIt = fileVars_.find(node->left->name);
-        if (fvIt != fileVars_.end()) {
-            fileVars_[node->left->name] = val;
-            writeFileVar(node->left->name, val);
-        }
-    } else if (node->left->type == NodeType::MEMBER_EXPR) {
-        ValuePtr obj = eval(node->left->object, env);
-        if (obj->type == ValueType::OBJECT || obj->type == ValueType::HASHMAP) {
-            obj->objectValue[node->left->memberName] = val;
-        } else if (obj->type == ValueType::INSTANCE) {
-            obj->properties[node->left->memberName] = val;
-        }
-    } else if (node->left->type == NodeType::INDEX_EXPR) {
-        ValuePtr obj = eval(node->left->object, env);
-        ValuePtr idx = eval(node->left->left, env);
-        if (obj->type == ValueType::ARRAY) {
-            size_t i = static_cast<size_t>(idx->toInt());
-            if (i < obj->arrayValue.size()) {
-                obj->arrayValue[i] = val;
-            }
-        } else if (obj->type == ValueType::OBJECT || obj->type == ValueType::HASHMAP) {
-            obj->objectValue[idx->toString()] = val;
-        }
-    }
-    
+    assignTo(node->left, val, env);
     return val;
 }
 
-ValuePtr Runtime::evalCompoundAssignment(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalCompoundAssignment(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr current = eval(node->left, env);
     ValuePtr rhs = eval(node->right, env);
+    if (node->opCode < 0) {
+        std::string base = node->op;
+        if (!base.empty() && base.back() == '=') base.pop_back();
+        node->opCode = base == "??" ? -2 : decodeBinOp(base);
+    }
     ValuePtr result;
-    
-    if (node->op == "+=") {
-        if (current->type == ValueType::STRING) {
-            result = Value::makeString(current->stringValue + rhs->toString());
-        } else {
-            result = Value::makeFloat(current->toNumber() + rhs->toNumber());
-        }
-    } else if (node->op == "-=") {
-        result = Value::makeFloat(current->toNumber() - rhs->toNumber());
-    } else if (node->op == "*=") {
-        result = Value::makeFloat(current->toNumber() * rhs->toNumber());
-    } else if (node->op == "/=") {
-        double d = rhs->toNumber();
-        if (d == 0) throw std::runtime_error("Division by zero");
-        result = Value::makeFloat(current->toNumber() / d);
+    if (node->opCode == -2) {   // ??=
+        result = (current->type == ValueType::NULL_VALUE || current->type == ValueType::NONE) ? rhs : current;
     } else {
-        result = current;
+        result = applyBinOp(node->opCode, current, rhs, node->op);
     }
-    
-    // Write back
-    if (node->left->type == NodeType::IDENTIFIER) {
-        env->set(node->left->name, result);
-    } else if (node->left->type == NodeType::MEMBER_EXPR) {
-        ValuePtr obj = eval(node->left->object, env);
-        if (obj->type == ValueType::INSTANCE) obj->properties[node->left->memberName] = result;
-        else obj->objectValue[node->left->memberName] = result;
-    }
-    
+    assignTo(node->left, result, env);
     return result;
 }
 
-ValuePtr Runtime::evalIf(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalIf(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr cond = eval(node->condition, env);
     if (cond->toBool()) {
         return eval(node->thenBranch, env);
@@ -703,41 +701,49 @@ ValuePtr Runtime::evalIf(ASTNodePtr node, std::shared_ptr<Environment> env) {
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalWhile(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalWhile(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr result = Value::makeNone();
     int iterations = 0;
+    const int limit = sandbox_.maxIterations();
     while (eval(node->condition, env)->toBool()) {
-        if (++iterations > sandbox_.maxIterations()) {
-            throw std::runtime_error("Infinite loop detected (exceeded " + std::to_string(sandbox_.maxIterations()) + " iterations)");
+        if (++iterations > limit && limit > 0) {
+            throw std::runtime_error("Infinite loop detected (exceeded " + std::to_string(limit) +
+                                     " iterations; raise it with <settings: maxIterations=N>)");
         }
-        try {
-            result = eval(node->body, env);
-        } catch (BreakSignal&) { break; }
-        catch (ContinueSignal&) { continue; }
+        result = eval(node->body, env);
+        if (t_ctrl != Ctrl::None) {
+            if (t_ctrl == Ctrl::Break) { t_ctrl = Ctrl::None; break; }
+            if (t_ctrl == Ctrl::Continue) { t_ctrl = Ctrl::None; continue; }
+            return result;   // Return propagates
+        }
     }
     return result;
 }
 
-ValuePtr Runtime::evalFor(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalFor(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     auto forEnv = env->createChild();
     if (node->init) eval(node->init, forEnv);
     
     ValuePtr result = Value::makeNone();
     int iterations = 0;
+    const int limit = sandbox_.maxIterations();
     while (!node->condition || eval(node->condition, forEnv)->toBool()) {
-        if (++iterations > sandbox_.maxIterations()) {
-            throw std::runtime_error("Infinite loop detected");
+        if (++iterations > limit && limit > 0) {
+            throw std::runtime_error("Infinite loop detected (exceeded " + std::to_string(limit) +
+                                     " iterations; raise it with <settings: maxIterations=N>)");
         }
-        try {
-            result = eval(node->body, forEnv);
-        } catch (BreakSignal&) { break; }
-        catch (ContinueSignal&) {}
+        result = eval(node->body, forEnv);
+        if (t_ctrl != Ctrl::None) {
+            if (t_ctrl == Ctrl::Break) { t_ctrl = Ctrl::None; break; }
+            if (t_ctrl == Ctrl::Continue) t_ctrl = Ctrl::None;
+            else return result;
+        }
         if (node->update) eval(node->update, forEnv);
     }
     return result;
 }
 
-ValuePtr Runtime::evalForEach(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalForEach(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr iterable = eval(node->condition, env);
     ValuePtr result = Value::makeNone();
     auto forEnv = env->createChild();
@@ -745,24 +751,28 @@ ValuePtr Runtime::evalForEach(ASTNodePtr node, std::shared_ptr<Environment> env)
     if (iterable->type == ValueType::ARRAY) {
         for (auto& item : iterable->arrayValue) {
             forEnv->define(node->name, item);
-            try {
-                result = eval(node->body, forEnv);
-            } catch (BreakSignal&) { break; }
-            catch (ContinueSignal&) { continue; }
+            result = eval(node->body, forEnv);
+            if (t_ctrl != Ctrl::None) {
+                if (t_ctrl == Ctrl::Break) { t_ctrl = Ctrl::None; break; }
+                if (t_ctrl == Ctrl::Continue) { t_ctrl = Ctrl::None; continue; }
+                return result;
+            }
         }
     } else if (iterable->type == ValueType::OBJECT || iterable->type == ValueType::HASHMAP) {
         for (auto& [key, val] : iterable->objectValue) {
             forEnv->define(node->name, Value::makeString(key));
-            try {
-                result = eval(node->body, forEnv);
-            } catch (BreakSignal&) { break; }
-            catch (ContinueSignal&) { continue; }
+            result = eval(node->body, forEnv);
+            if (t_ctrl != Ctrl::None) {
+                if (t_ctrl == Ctrl::Break) { t_ctrl = Ctrl::None; break; }
+                if (t_ctrl == Ctrl::Continue) { t_ctrl = Ctrl::None; continue; }
+                return result;
+            }
         }
     }
     return result;
 }
 
-ValuePtr Runtime::evalSwitch(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalSwitch(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr switchVal = eval(node->condition, env);
     bool matched = false;
     
@@ -776,16 +786,16 @@ ValuePtr Runtime::evalSwitch(ASTNodePtr node, std::shared_ptr<Environment> env) 
         if (matched || caseNode->isDefault) {
             matched = true;
             for (auto& stmt : caseNode->children) {
-                try {
-                    eval(stmt, env);
-                } catch (BreakSignal&) { return Value::makeNone(); }
+                eval(stmt, env);
+                if (t_ctrl == Ctrl::Break) { t_ctrl = Ctrl::None; return Value::makeNone(); }
+                if (t_ctrl != Ctrl::None) return Value::makeNone();   // return / continue propagate
             }
         }
     }
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalTryCatch(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalTryCatch(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr result = Value::makeNone();
     try {
         result = eval(node->body, env);
@@ -803,18 +813,28 @@ ValuePtr Runtime::evalTryCatch(ASTNodePtr node, std::shared_ptr<Environment> env
         }
     }
     if (node->finallyBlock) {
+        Ctrl saved = t_ctrl;
+        ValuePtr savedRet = t_ret;
+        t_ctrl = Ctrl::None;
         eval(node->finallyBlock, env);
+        if (t_ctrl == Ctrl::None) { t_ctrl = saved; t_ret = savedRet; }
     }
     return result;
 }
 
-ValuePtr Runtime::evalFuncDecl(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalFuncDecl(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
+    if (settings_.count("functions") && settings_["functions"] == "immutable" && env->hasLocal(node->name)) {
+        auto existing = env->get(node->name);
+        if (existing && existing->type == ValueType::FUNCTION)
+            throw std::runtime_error("Cannot redefine function '" + node->name + "' (functions=immutable)");
+    }
     auto func = Value::makeFunction(node->name, node->params, node->body, env);
+    func->paramDefaults = node->paramDefaults;
     env->define(node->name, func);
     return func;
 }
 
-ValuePtr Runtime::evalClassDecl(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalClassDecl(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     auto classDef = std::make_shared<ClassDef>();
     classDef->name = node->name;
     classDef->parentName = node->parentClass;
@@ -843,7 +863,7 @@ ValuePtr Runtime::evalClassDecl(ASTNodePtr node, std::shared_ptr<Environment> en
     return classVal;
 }
 
-ValuePtr Runtime::evalNewExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalNewExpr(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr classVal = env->get(node->name);
     if (!classVal || classVal->type != ValueType::CLASS) {
         throw std::runtime_error("'" + node->name + "' is not a class");
@@ -878,28 +898,22 @@ ValuePtr Runtime::evalNewExpr(ASTNodePtr node, std::shared_ptr<Environment> env)
                         superEnv->define(parentCtorRef->params[i], 
                             i < superArgs.size() ? superArgs[i] : Value::makeNull());
                     }
-                    try {
-                        rtPtr->eval(parentCtorRef->body, superEnv);
-                    } catch (ReturnSignal&) {}
+                    rtPtr->runBody(parentCtorRef->body, superEnv, "super.constructor");
                     return Value::makeNone();
                 });
             ctorEnv->define("super", superObj);
         }
         
         auto& ctor = classVal->classDef->constructorNode;
-        for (size_t i = 0; i < ctor->params.size(); i++) {
-            ctorEnv->define(ctor->params[i], i < args.size() ? args[i] : Value::makeNull());
-        }
+        bindParams(ctorEnv, ctor->params, ctor->paramDefaults, args);
         
-        try {
-            eval(ctor->body, ctorEnv);
-        } catch (ReturnSignal&) {}
+        runBody(ctor->body, ctorEnv, node->name + ".constructor");
     }
     
     return instance;
 }
 
-ValuePtr Runtime::evalCallExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalCallExpr(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     // Evaluate arguments, handling spread
     std::vector<ValuePtr> args;
     for (auto& arg : node->arguments) {
@@ -933,7 +947,7 @@ ValuePtr Runtime::evalCallExpr(ASTNodePtr node, std::shared_ptr<Environment> env
     return callFunction(func, args, env);
 }
 
-ValuePtr Runtime::evalMemberExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalMemberExpr(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr obj = eval(node->object, env);
     const std::string& member = node->memberName;
     
@@ -945,6 +959,7 @@ ValuePtr Runtime::evalMemberExpr(ASTNodePtr node, std::shared_ptr<Environment> e
         if (obj->instanceClass && obj->instanceClass->methods.count(member)) {
             auto method = obj->instanceClass->methods[member];
             auto boundFunc = Value::makeFunction(member, method->params, method->body, env);
+            boundFunc->paramDefaults = method->paramDefaults;
             return boundFunc;
         }
     }
@@ -970,7 +985,7 @@ ValuePtr Runtime::evalMemberExpr(ASTNodePtr node, std::shared_ptr<Environment> e
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalIndexExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalIndexExpr(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr obj = eval(node->object, env);
     ValuePtr idx = eval(node->left, env);
     
@@ -1011,123 +1026,207 @@ ValuePtr Runtime::evalIndexExpr(ASTNodePtr node, std::shared_ptr<Environment> en
     return Value::makeNull();
 }
 
-ValuePtr Runtime::evalBinaryExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+// Operator codes, decoded once per AST node (string compares were a hot spot).
+enum BinOp : int {
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_POW, OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE,
+    OP_AND, OP_OR, OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR, OP_UNKNOWN
+};
+
+static int decodeBinOp(const std::string& op) {
+    static const std::unordered_map<std::string, int> m = {
+        {"+", OP_ADD}, {"-", OP_SUB}, {"*", OP_MUL}, {"/", OP_DIV}, {"%", OP_MOD}, {"**", OP_POW},
+        {"==", OP_EQ}, {"!=", OP_NE}, {"<", OP_LT}, {">", OP_GT}, {"<=", OP_LE}, {">=", OP_GE},
+        {"&&", OP_AND}, {"and", OP_AND}, {"||", OP_OR}, {"or", OP_OR},
+        {"&", OP_BAND}, {"|", OP_BOR}, {"^", OP_BXOR}, {"<<", OP_SHL}, {">>", OP_SHR}};
+    auto it = m.find(op);
+    return it == m.end() ? OP_UNKNOWN : it->second;
+}
+
+static bool valuesEqual(const ValuePtr& left, const ValuePtr& right) {
+    if (left->type == right->type) {
+        switch (left->type) {
+            case ValueType::INTEGER: return left->intValue == right->intValue;
+            case ValueType::FLOAT:   return left->floatValue == right->floatValue;
+            case ValueType::BOOLEAN: return left->boolValue == right->boolValue;
+            case ValueType::STRING:  return left->stringValue == right->stringValue;
+            case ValueType::NULL_VALUE:
+            case ValueType::NONE:    return true;
+            default:                 return left->toString() == right->toString();
+        }
+    }
+    if ((left->type == ValueType::INTEGER || left->type == ValueType::FLOAT) &&
+        (right->type == ValueType::INTEGER || right->type == ValueType::FLOAT))
+        return left->toNumber() == right->toNumber();
+    if ((left->type == ValueType::NULL_VALUE || left->type == ValueType::NONE) &&
+        (right->type == ValueType::NULL_VALUE || right->type == ValueType::NONE)) return true;
+    return left->toString() == right->toString();
+}
+
+// Shared arithmetic for binary and compound-assignment operators.
+static ValuePtr applyBinOp(int op, const ValuePtr& left, const ValuePtr& right, const std::string& opText) {
+    const bool ints = left->type == ValueType::INTEGER && right->type == ValueType::INTEGER;
+    switch (op) {
+        case OP_ADD:
+            if (left->type == ValueType::STRING || right->type == ValueType::STRING)
+                return Value::makeString(left->toString() + right->toString());
+            if (left->type == ValueType::ARRAY && right->type == ValueType::ARRAY) {
+                auto out = left->arrayValue;
+                out.insert(out.end(), right->arrayValue.begin(), right->arrayValue.end());
+                return Value::makeArray(out);
+            }
+            if (ints) return Value::makeInt(left->intValue + right->intValue);
+            return Value::makeFloat(left->toNumber() + right->toNumber());
+        case OP_SUB:
+            if (ints) return Value::makeInt(left->intValue - right->intValue);
+            return Value::makeFloat(left->toNumber() - right->toNumber());
+        case OP_MUL:
+            if (ints) return Value::makeInt(left->intValue * right->intValue);
+            if (left->type == ValueType::STRING && right->type == ValueType::INTEGER) {
+                std::string out;
+                for (int64_t i = 0; i < right->intValue; ++i) out += left->stringValue;
+                return Value::makeString(out);
+            }
+            return Value::makeFloat(left->toNumber() * right->toNumber());
+        case OP_DIV: {
+            double d = right->toNumber();
+            if (d == 0) throw std::runtime_error("Division by zero");
+            if (ints && left->intValue % right->intValue == 0) return Value::makeInt(left->intValue / right->intValue);
+            return Value::makeFloat(left->toNumber() / d);
+        }
+        case OP_MOD: {
+            if (ints) {
+                if (right->intValue == 0) throw std::runtime_error("Modulo by zero");
+                return Value::makeInt(left->intValue % right->intValue);
+            }
+            double d = right->toNumber();
+            if (d == 0) throw std::runtime_error("Modulo by zero");
+            return Value::makeFloat(std::fmod(left->toNumber(), d));
+        }
+        case OP_POW:
+            if (ints && right->intValue >= 0 && right->intValue < 63) {
+                int64_t res = 1, b = left->intValue;
+                for (int64_t e = right->intValue; e > 0; --e) res *= b;
+                return Value::makeInt(res);
+            }
+            return Value::makeFloat(std::pow(left->toNumber(), right->toNumber()));
+        case OP_EQ: return Value::makeBool(valuesEqual(left, right));
+        case OP_NE: return Value::makeBool(!valuesEqual(left, right));
+        case OP_LT:
+            if (left->type == ValueType::STRING && right->type == ValueType::STRING) return Value::makeBool(left->stringValue < right->stringValue);
+            if (ints) return Value::makeBool(left->intValue < right->intValue);
+            return Value::makeBool(left->toNumber() < right->toNumber());
+        case OP_GT:
+            if (left->type == ValueType::STRING && right->type == ValueType::STRING) return Value::makeBool(left->stringValue > right->stringValue);
+            if (ints) return Value::makeBool(left->intValue > right->intValue);
+            return Value::makeBool(left->toNumber() > right->toNumber());
+        case OP_LE:
+            if (left->type == ValueType::STRING && right->type == ValueType::STRING) return Value::makeBool(left->stringValue <= right->stringValue);
+            if (ints) return Value::makeBool(left->intValue <= right->intValue);
+            return Value::makeBool(left->toNumber() <= right->toNumber());
+        case OP_GE:
+            if (left->type == ValueType::STRING && right->type == ValueType::STRING) return Value::makeBool(left->stringValue >= right->stringValue);
+            if (ints) return Value::makeBool(left->intValue >= right->intValue);
+            return Value::makeBool(left->toNumber() >= right->toNumber());
+        case OP_BAND: return Value::makeInt(left->toInt() & right->toInt());
+        case OP_BOR:  return Value::makeInt(left->toInt() | right->toInt());
+        case OP_BXOR: return Value::makeInt(left->toInt() ^ right->toInt());
+        case OP_SHL:  return Value::makeInt(left->toInt() << (right->toInt() & 63));
+        case OP_SHR:  return Value::makeInt(left->toInt() >> (right->toInt() & 63));
+        default: break;
+    }
+    throw std::runtime_error("Unknown operator: " + opText);
+}
+
+ValuePtr Runtime::evalBinaryExpr(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
+    if (node->opCode < 0) node->opCode = decodeBinOp(node->op);
+    const int op = node->opCode;
     ValuePtr left = eval(node->left, env);
-    
+
     // Short circuit for logical ops
-    if (node->op == "&&") {
+    if (op == OP_AND) {
         if (!left->toBool()) return Value::makeBool(false);
         return Value::makeBool(eval(node->right, env)->toBool());
     }
-    if (node->op == "||") {
+    if (op == OP_OR) {
         if (left->toBool()) return left;
         return eval(node->right, env);
     }
-    
     ValuePtr right = eval(node->right, env);
-    
-    // String concatenation
-    if (node->op == "+" && (left->type == ValueType::STRING || right->type == ValueType::STRING)) {
-        return Value::makeString(left->toString() + right->toString());
-    }
-    
-    // Arithmetic
-    if (node->op == "+") {
-        if (left->type == ValueType::INTEGER && right->type == ValueType::INTEGER)
-            return Value::makeInt(left->intValue + right->intValue);
-        return Value::makeFloat(left->toNumber() + right->toNumber());
-    }
-    if (node->op == "-") {
-        if (left->type == ValueType::INTEGER && right->type == ValueType::INTEGER)
-            return Value::makeInt(left->intValue - right->intValue);
-        return Value::makeFloat(left->toNumber() - right->toNumber());
-    }
-    if (node->op == "*") {
-        if (left->type == ValueType::INTEGER && right->type == ValueType::INTEGER)
-            return Value::makeInt(left->intValue * right->intValue);
-        return Value::makeFloat(left->toNumber() * right->toNumber());
-    }
-    if (node->op == "/") {
-        double d = right->toNumber();
-        if (d == 0) throw std::runtime_error("Division by zero");
-        return Value::makeFloat(left->toNumber() / d);
-    }
-    if (node->op == "%") {
-        int64_t d = right->toInt();
-        if (d == 0) throw std::runtime_error("Modulo by zero");
-        return Value::makeInt(left->toInt() % d);
-    }
-    if (node->op == "**") {
-        return Value::makeFloat(std::pow(left->toNumber(), right->toNumber()));
-    }
-    
-    // Comparison
-    if (node->op == "==" || node->op == "!=") {
-        bool equal;
-        if (left->type == right->type) {
-            switch (left->type) {
-                case ValueType::INTEGER: equal = left->intValue == right->intValue; break;
-                case ValueType::FLOAT: equal = left->floatValue == right->floatValue; break;
-                case ValueType::BOOLEAN: equal = left->boolValue == right->boolValue; break;
-                case ValueType::NULL_VALUE:
-                case ValueType::NONE: equal = true; break;
-                default: {
-                    std::string ls = left->toString();
-                    std::string rs = right->toString();
-                    equal = (ls == rs);
-                    break;
-                }
-            }
-        } else if ((left->type == ValueType::INTEGER || left->type == ValueType::FLOAT) &&
-                   (right->type == ValueType::INTEGER || right->type == ValueType::FLOAT)) {
-            equal = left->toNumber() == right->toNumber();
-        } else {
-            std::string ls = left->toString();
-            std::string rs = right->toString();
-            equal = (ls == rs);
-        }
-        return Value::makeBool(node->op == "==" ? equal : !equal);
-    }
-    if (node->op == "<") return Value::makeBool(left->toNumber() < right->toNumber());
-    if (node->op == ">") return Value::makeBool(left->toNumber() > right->toNumber());
-    if (node->op == "<=") return Value::makeBool(left->toNumber() <= right->toNumber());
-    if (node->op == ">=") return Value::makeBool(left->toNumber() >= right->toNumber());
-    
-    // Bitwise
-    if (node->op == "&") return Value::makeInt(left->toInt() & right->toInt());
-    if (node->op == "|") return Value::makeInt(left->toInt() | right->toInt());
-    if (node->op == "^") return Value::makeInt(left->toInt() ^ right->toInt());
-    if (node->op == "<<") return Value::makeInt(left->toInt() << right->toInt());
-    if (node->op == ">>") return Value::makeInt(left->toInt() >> right->toInt());
-    
-    throw std::runtime_error("Unknown operator: " + node->op);
+    return applyBinOp(op, left, right, node->op);
 }
 
-ValuePtr Runtime::evalUnaryExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+// Store `val` into an assignable expression (identifier, member, index).
+void Runtime::assignTo(ASTNodePtr target, ValuePtr val, std::shared_ptr<Environment> env) {
+    switch (target->type) {
+        case NodeType::IDENTIFIER: {
+            if (strict_ && !env->has(target->name)) {
+                throw std::runtime_error("strictMode: assignment to undeclared variable '" + target->name +
+                                         "' - declare it first with let/var/const");
+            }
+            env->set(target->name, val);
+            auto fvIt = fileVars_.find(target->name);
+            if (fvIt != fileVars_.end()) {
+                fileVars_[target->name] = val;
+                writeFileVar(target->name, val);
+            }
+            return;
+        }
+        case NodeType::MEMBER_EXPR: {
+            ValuePtr obj = eval(target->object, env);
+            if (obj->type == ValueType::OBJECT || obj->type == ValueType::HASHMAP) obj->objectValue[target->memberName] = val;
+            else if (obj->type == ValueType::INSTANCE) obj->properties[target->memberName] = val;
+            else throw std::runtime_error("Cannot set property '" + target->memberName + "' on " + obj->toString());
+            return;
+        }
+        case NodeType::INDEX_EXPR: {
+            ValuePtr obj = eval(target->object, env);
+            ValuePtr idx = eval(target->left, env);
+            if (obj->type == ValueType::ARRAY) {
+                int64_t i = idx->toInt();
+                if (i < 0) i += (int64_t)obj->arrayValue.size();
+                if (i < 0) throw std::runtime_error("Array index " + idx->toString() + " out of range");
+                if ((size_t)i >= obj->arrayValue.size()) obj->arrayValue.resize((size_t)i + 1, Value::makeNull());
+                obj->arrayValue[(size_t)i] = val;
+            } else if (obj->type == ValueType::OBJECT || obj->type == ValueType::HASHMAP) {
+                obj->objectValue[idx->toString()] = val;
+            } else if (obj->type == ValueType::INSTANCE) {
+                obj->properties[idx->toString()] = val;
+            } else {
+                throw std::runtime_error("Cannot index-assign into " + obj->toString());
+            }
+            return;
+        }
+        default:
+            throw std::runtime_error("Invalid assignment target");
+    }
+}
+
+ValuePtr Runtime::evalUnaryExpr(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
+    const std::string& op = node->op;
+    if (op == "++" || op == "++_post" || op == "--" || op == "--_post") {
+        ValuePtr operand = eval(node->left, env);
+        bool inc = op[0] == '+';
+        ValuePtr newVal = operand->type == ValueType::INTEGER
+            ? Value::makeInt(operand->intValue + (inc ? 1 : -1))
+            : Value::makeFloat(operand->toNumber() + (inc ? 1 : -1));
+        assignTo(node->left, newVal, env);
+        return (op == "++" || op == "--") ? newVal : operand;
+    }
     ValuePtr operand = eval(node->left, env);
-    
-    if (node->op == "-") return Value::makeFloat(-operand->toNumber());
-    if (node->op == "!" || node->op == "not") return Value::makeBool(!operand->toBool());
-    if (node->op == "~") return Value::makeInt(~operand->toInt());
-    if (node->op == "++" || node->op == "++_post") {
-        ValuePtr newVal = Value::makeFloat(operand->toNumber() + 1);
-        if (node->left->type == NodeType::IDENTIFIER) {
-            env->set(node->left->name, newVal);
-        }
-        return node->op == "++" ? newVal : operand;
+    if (op == "-") {
+        if (operand->type == ValueType::INTEGER) return Value::makeInt(-operand->intValue);
+        return Value::makeFloat(-operand->toNumber());
     }
-    if (node->op == "--" || node->op == "--_post") {
-        ValuePtr newVal = Value::makeFloat(operand->toNumber() - 1);
-        if (node->left->type == NodeType::IDENTIFIER) {
-            env->set(node->left->name, newVal);
-        }
-        return node->op == "--" ? newVal : operand;
+    if (op == "+") {
+        if (operand->type == ValueType::INTEGER || operand->type == ValueType::FLOAT) return operand;
+        return Value::makeFloat(operand->toNumber());
     }
-    
+    if (op == "!" || op == "not") return Value::makeBool(!operand->toBool());
+    if (op == "~") return Value::makeInt(~operand->toInt());
     return operand;
 }
 
-ValuePtr Runtime::evalImport(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalImport(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     if (node->type == NodeType::IMPORT_COMMUNITY) {
         // Community module: import @author:modulename [-as alias]
         ValuePtr module = modules_.loadCommunityModule(node->author, node->moduleName, env);
@@ -1191,7 +1290,7 @@ ValuePtr Runtime::evalImport(ASTNodePtr node, std::shared_ptr<Environment> env) 
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalInstance(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalInstance(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     instances_.createInstance(node->instanceName, [this, node, env]() {
         auto instanceEnv = env->createChild();
         try {
@@ -1203,14 +1302,15 @@ ValuePtr Runtime::evalInstance(ASTNodePtr node, std::shared_ptr<Environment> env
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalRuntimeFunc(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalRuntimeFunc(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     runtimeFunctions_[node->name] = node;
     auto func = Value::makeFunction(node->name, node->params, node->body, env);
+    func->paramDefaults = node->paramDefaults;
     env->define(node->name, func);
     return func;
 }
 
-ValuePtr Runtime::evalModify(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalModify(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     if (settings_["functions"] != "mutable") {
         throw std::runtime_error("Cannot modify functions: functions are not mutable. Set functions=mutable in settings.");
     }
@@ -1280,7 +1380,7 @@ ValuePtr Runtime::evalModify(ASTNodePtr node, std::shared_ptr<Environment> env) 
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalDelete(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalDelete(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     if (node->isForever) {
         env->remove(node->targetName);
         runtimeFunctions_.erase(node->targetName);
@@ -1292,7 +1392,7 @@ ValuePtr Runtime::evalDelete(ASTNodePtr node, std::shared_ptr<Environment> env) 
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalEnumDecl(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalEnumDecl(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     auto enumObj = Value::makeObject();
     for (auto& [memberName, valNode] : node->objectPairs) {
         auto val = eval(valNode, env);
@@ -1302,7 +1402,7 @@ ValuePtr Runtime::evalEnumDecl(ASTNodePtr node, std::shared_ptr<Environment> env
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalModuleDecl(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalModuleDecl(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     // module myModule { var x = 1; func greet() { ... } }
     // Creates an object with all definitions as properties
     auto moduleObj = Value::makeObject();
@@ -1335,7 +1435,7 @@ ValuePtr Runtime::evalModuleDecl(ASTNodePtr node, std::shared_ptr<Environment> e
     return moduleObj;
 }
 
-ValuePtr Runtime::evalVarcodeDecl(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalVarcodeDecl(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     // Collect statements from the block
     std::vector<ASTNodePtr> statements;
     if (node->body && !node->body->children.empty()) {
@@ -1350,7 +1450,7 @@ ValuePtr Runtime::evalVarcodeDecl(ASTNodePtr node, std::shared_ptr<Environment> 
     return vc;
 }
 
-ValuePtr Runtime::evalFileVarDecl(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalFileVarDecl(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     // :var name = value — file-persistent variable
     ValuePtr val = node->left ? eval(node->left, env) : Value::makeNone();
     
@@ -1406,7 +1506,7 @@ void Runtime::writeFileVar(const std::string& name, ValuePtr val) {
     outFile.close();
 }
 
-ValuePtr Runtime::evalObjectLiteral(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalObjectLiteral(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     auto obj = Value::makeObject();
     for (auto& [key, valNode] : node->objectPairs) {
         obj->objectValue[key] = eval(valNode, env);
@@ -1414,7 +1514,7 @@ ValuePtr Runtime::evalObjectLiteral(ASTNodePtr node, std::shared_ptr<Environment
     return obj;
 }
 
-ValuePtr Runtime::evalArrayLiteral(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalArrayLiteral(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     auto arr = Value::makeArray();
     for (auto& child : node->children) {
         if (child->type == NodeType::SPREAD_EXPR) {
@@ -1433,18 +1533,20 @@ ValuePtr Runtime::evalArrayLiteral(ASTNodePtr node, std::shared_ptr<Environment>
     return arr;
 }
 
-ValuePtr Runtime::evalLambda(ASTNodePtr node, std::shared_ptr<Environment> env) {
-    return Value::makeFunction("<lambda>", node->params, node->body, env);
+ValuePtr Runtime::evalLambda(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
+    auto lam = Value::makeFunction("<lambda>", node->params, node->body, env);
+    lam->paramDefaults = node->paramDefaults;
+    return lam;
 }
 
-ValuePtr Runtime::evalTernary(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalTernary(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     if (eval(node->condition, env)->toBool()) {
         return eval(node->thenBranch->left, env);
     }
     return eval(node->elseBranch->left, env);
 }
 
-ValuePtr Runtime::evalNullCoalesce(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalNullCoalesce(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr left = eval(node->left, env);
     if (left->type != ValueType::NULL_VALUE && left->type != ValueType::NONE) {
         return left;
@@ -1452,13 +1554,13 @@ ValuePtr Runtime::evalNullCoalesce(ASTNodePtr node, std::shared_ptr<Environment>
     return eval(node->right, env);
 }
 
-ValuePtr Runtime::evalPipeExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalPipeExpr(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr left = eval(node->left, env);
     ValuePtr right = eval(node->right, env);
     return callFunction(right, {left}, env);
 }
 
-ValuePtr Runtime::evalOptionalMemberExpr(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalOptionalMemberExpr(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     ValuePtr obj = eval(node->object, env);
     if (obj->type == ValueType::NULL_VALUE || obj->type == ValueType::NONE) {
         return Value::makeNull();
@@ -1467,9 +1569,10 @@ ValuePtr Runtime::evalOptionalMemberExpr(ASTNodePtr node, std::shared_ptr<Enviro
     return evalMemberExpr(node, env);
 }
 
-ValuePtr Runtime::evalSettings(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalSettings(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     for (auto& [key, val] : node->settings) {
         settings_[key] = val;
+        if (key == "commentMode") settings_["CommentMode"] = val;
         // Handle inline permissions in settings block
         if (key == "permissions" || key == "Permissions") {
             std::istringstream iss(val);
@@ -1494,10 +1597,11 @@ ValuePtr Runtime::evalSettings(ASTNodePtr node, std::shared_ptr<Environment> env
     }
     // Also apply global permissions from settings
     applyPermissionsFromSettings();
+    applyEnforcedSettings();
     return Value::makeNone();
 }
 
-ValuePtr Runtime::evalPermissions(ASTNodePtr node, std::shared_ptr<Environment> env) {
+ValuePtr Runtime::evalPermissions(const ASTNodePtr& node, const std::shared_ptr<Environment>& env) {
     std::string spec = node->stringValue;
     // Parse "* allow" or specific permissions
     if (spec.find("*") != std::string::npos && spec.find("allow") != std::string::npos) {
@@ -1528,6 +1632,129 @@ ValuePtr Runtime::evalPermissions(ASTNodePtr node, std::shared_ptr<Environment> 
     return Value::makeNone();
 }
 
+// Evaluate a function/method body: maintains the script call stack, enforces
+// maxCallDepth, records timing when profiling, and resolves `return`.
+ValuePtr Runtime::runBody(ASTNodePtr body, std::shared_ptr<Environment> env, const std::string& name) {
+    if ((int)t_stack.size() >= maxCallDepth_) {
+        throw std::runtime_error("Maximum call depth exceeded (" + std::to_string(maxCallDepth_) +
+                                 " nested calls) - runaway recursion? Raise it with <settings: maxCallDepth=N>");
+    }
+    // Record where the call happened (the statement running in the caller).
+    if (t_curTok && t_curTok->line > 0) t_stack.push_back({name, t_curTok->filename, t_curTok->line});
+    else t_stack.push_back({name, body ? body->token.filename : "", body ? body->token.line : 0});
+    struct Pop { ~Pop() { t_stack.pop_back(); } } pop;
+    std::chrono::steady_clock::time_point t0;
+    if (timing_) t0 = std::chrono::steady_clock::now();
+    ValuePtr result = eval(body, env);
+    if (t_ctrl != Ctrl::None) {
+        if (t_ctrl == Ctrl::Return) result = t_ret;
+        t_ctrl = Ctrl::None;       // stray break/continue cannot leave a function
+        t_ret.reset();
+    }
+    if (timing_) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::lock_guard<std::mutex> lk(diagMutex_);
+        auto& e = profile_[name];
+        e.calls++;
+        e.totalMs += ms;
+    }
+    return result ? result : Value::makeNone();
+}
+
+// "Hello, ${name}!" — ${...} with a variable (or dotted path such as user.name)
+// that exists in the script is replaced by its value; anything else is kept
+// as literal text, so strings meant for shells (e.g. "${PATH}") still work.
+std::string Runtime::interpolate(const std::string& s, const std::shared_ptr<Environment>& env) {
+    std::string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t open = s.find("${", i);
+        if (open == std::string::npos) { out += s.substr(i); break; }
+        size_t close = s.find('}', open + 2);
+        if (close == std::string::npos) { out += s.substr(i); break; }
+        out += s.substr(i, open - i);
+        std::string expr = s.substr(open + 2, close - open - 2);
+        while (!expr.empty() && expr.front() == ' ') expr.erase(0, 1);
+        while (!expr.empty() && expr.back() == ' ') expr.pop_back();
+        ValuePtr v;
+        bool simple = !expr.empty() && (std::isalpha((unsigned char)expr[0]) || expr[0] == '_');
+        for (char c : expr) if (!(std::isalnum((unsigned char)c) || c == '_' || c == '.')) simple = false;
+        if (simple) {
+            size_t dot = expr.find('.');
+            v = env->get(expr.substr(0, dot));
+            while (v && dot != std::string::npos) {
+                size_t next = expr.find('.', dot + 1);
+                std::string key = expr.substr(dot + 1, next == std::string::npos ? std::string::npos : next - dot - 1);
+                if (v->type == ValueType::OBJECT || v->type == ValueType::HASHMAP) {
+                    auto it = v->objectValue.find(key);
+                    v = it == v->objectValue.end() ? nullptr : it->second;
+                } else if (v->type == ValueType::INSTANCE) {
+                    auto it = v->properties.find(key);
+                    v = it == v->properties.end() ? nullptr : it->second;
+                } else {
+                    v = nullptr;
+                }
+                dot = next;
+            }
+        }
+        if (v) out += v->toString();
+        else out += s.substr(open, close - open + 1);
+        i = close + 1;
+    }
+    return out;
+}
+
+// JavaScript-style globals (Math, JSON, String, Regex, match, findAll) are
+// backed by the built-in modules and loaded the first time they are used.
+ValuePtr Runtime::lazyGlobal(const std::string& name) {
+    static const std::unordered_set<std::string> known = {"Math", "JSON", "String", "Regex", "RegExp", "match", "findAll", "File"};
+    if (!known.count(name)) return nullptr;
+    std::lock_guard<std::mutex> lk(lazyMutex_);
+    if (auto existing = globalEnv_->get(name)) return existing;
+    auto load = [&](const char* m) { return modules_.loadModule(m, globalEnv_); };
+    ValuePtr v;
+    if (name == "Math") {
+        v = Value::makeObject({});
+        auto math = load("math");
+        if (math) v->objectValue = math->objectValue;
+        auto rnd = load("random");
+        if (rnd && rnd->objectValue.count("float")) v->objectValue["random"] = rnd->objectValue["float"];
+    } else if (name == "JSON") {
+        v = load("json");
+    } else if (name == "String") {
+        v = load("string");
+    } else if (name == "File") {
+        v = load("file");
+    } else if (name == "Regex" || name == "RegExp") {
+        v = load("regex");
+    } else {
+        auto rx = load("regex");
+        if (rx) v = rx->objectValue[name == "match" ? "test" : "find"];
+    }
+    if (v && v->type != ValueType::NULL_VALUE) globalEnv_->define(name, v);
+    return v && v->type != ValueType::NULL_VALUE ? v : nullptr;
+}
+
+// Bind call arguments to parameters; a missing argument takes the
+// parameter's default (evaluated in the function's own scope, so it may use
+// earlier parameters) or null.
+void Runtime::bindParams(const std::shared_ptr<Environment>& fenv, const std::vector<std::string>& params,
+                         const std::vector<ASTNodePtr>& defaults, const std::vector<ValuePtr>& args) {
+    for (size_t i = 0; i < params.size(); i++) {
+        if (params[i].size() > 3 && params[i].compare(0, 3, "...") == 0) {
+            std::vector<ValuePtr> rest;
+            for (size_t k = i; k < args.size(); ++k) rest.push_back(args[k]);
+            fenv->define(params[i].substr(3), Value::makeArray(rest));
+            break;
+        }
+        ValuePtr v;
+        if (i < args.size()) v = args[i];
+        else if (i < defaults.size() && defaults[i]) v = eval(defaults[i], fenv);
+        else v = Value::makeNull();
+        fenv->define(params[i], v);
+    }
+}
+
 ValuePtr Runtime::callFunction(ValuePtr func, const std::vector<ValuePtr>& args, std::shared_ptr<Environment> env) {
     if (!func) throw std::runtime_error("Attempt to call null value");
     
@@ -1537,9 +1764,7 @@ ValuePtr Runtime::callFunction(ValuePtr func, const std::vector<ValuePtr>& args,
     
     if (func->type == ValueType::FUNCTION) {
         auto funcEnv = func->closure ? func->closure->createChild() : env->createChild();
-        for (size_t i = 0; i < func->params.size(); i++) {
-            funcEnv->define(func->params[i], i < args.size() ? args[i] : Value::makeNull());
-        }
+        bindParams(funcEnv, func->params, func->paramDefaults, args);
         // Debug: push/pop stack frame
         if (debugger_ && debugger_->isActive() && func->funcBody) {
             debugger_->pushFrame(func->funcName.empty() ? "<anonymous>" : func->funcName,
@@ -1548,12 +1773,9 @@ ValuePtr Runtime::callFunction(ValuePtr func, const std::vector<ValuePtr>& args,
                                 func->funcBody->token.column, funcEnv);
         }
         try {
-            auto result = eval(func->funcBody, funcEnv);
+            auto result = runBody(func->funcBody, funcEnv, func->funcName.empty() ? "<anonymous>" : func->funcName);
             if (debugger_ && debugger_->isActive()) debugger_->popFrame();
             return result;
-        } catch (ReturnSignal& ret) {
-            if (debugger_ && debugger_->isActive()) debugger_->popFrame();
-            return ret.value;
         } catch (...) {
             if (debugger_ && debugger_->isActive()) debugger_->popFrame();
             throw;
@@ -1566,6 +1788,11 @@ ValuePtr Runtime::callFunction(ValuePtr func, const std::vector<ValuePtr>& args,
         ValuePtr result = Value::makeNone();
         for (auto& stmt : func->codeStatements) {
             result = eval(stmt, vcEnv);
+            if (t_ctrl != Ctrl::None) {
+                if (t_ctrl == Ctrl::Return) result = t_ret;
+                t_ctrl = Ctrl::None; t_ret.reset();
+                break;
+            }
         }
         return result;
     }
@@ -1581,14 +1808,8 @@ ValuePtr Runtime::callMethod(ValuePtr obj, const std::string& methodName,
             auto& method = obj->instanceClass->methods[methodName];
             auto methodEnv = env->createChild();
             methodEnv->define("this", obj);
-            for (size_t i = 0; i < method->params.size(); i++) {
-                methodEnv->define(method->params[i], i < args.size() ? args[i] : Value::makeNull());
-            }
-            try {
-                return eval(method->body, methodEnv);
-            } catch (ReturnSignal& ret) {
-                return ret.value;
-            }
+            bindParams(methodEnv, method->params, method->paramDefaults, args);
+            return runBody(method->body, methodEnv, obj->instanceClass->name + "." + methodName);
         }
     }
     
@@ -1600,14 +1821,8 @@ ValuePtr Runtime::callMethod(ValuePtr obj, const std::string& methodName,
                 // Bind 'this' to the object for user-defined functions
                 auto funcEnv = it->second->closure ? it->second->closure->createChild() : env->createChild();
                 funcEnv->define("this", obj);
-                for (size_t i = 0; i < it->second->params.size(); i++) {
-                    funcEnv->define(it->second->params[i], i < args.size() ? args[i] : Value::makeNull());
-                }
-                try {
-                    return eval(it->second->funcBody, funcEnv);
-                } catch (ReturnSignal& ret) {
-                    return ret.value;
-                }
+                bindParams(funcEnv, it->second->params, it->second->paramDefaults, args);
+                return runBody(it->second->funcBody, funcEnv, methodName);
             }
             return callFunction(it->second, args, env);
         }
@@ -1643,6 +1858,10 @@ ValuePtr Runtime::callMethod(ValuePtr obj, const std::string& methodName,
             auto arr = Value::makeArray();
             std::string s = obj->stringValue;
             size_t pos = 0;
+            if (delim.empty()) {   // split("abc", "") -> ["a", "b", "c"]
+                for (char ch : s) arr->arrayValue.push_back(Value::makeString(std::string(1, ch)));
+                return arr;
+            }
             while ((pos = s.find(delim)) != std::string::npos) {
                 arr->arrayValue.push_back(Value::makeString(s.substr(0, pos)));
                 s.erase(0, pos + delim.length());
@@ -1893,6 +2112,188 @@ ValuePtr Runtime::callMethod(ValuePtr obj, const std::string& methodName,
 
 void Runtime::registerBuiltins() {
     Builtins::registerAll(globalEnv_, this);
+}
+
+// Debugging & testing builtins that need access to the runtime state.
+void Runtime::registerDebugBuiltins() {
+    auto def = [this](const std::string& name, NativeFunction fn) {
+        globalEnv_->define(name, Value::makeNativeFunction(name, std::move(fn)));
+    };
+    auto where = []() -> std::string {
+        if (!t_curTok || t_curTok->line <= 0) return "";
+        return std::filesystem::path(t_curTok->filename).filename().string() + ":" + std::to_string(t_curTok->line);
+    };
+
+    // ── array helpers (mutating ones change the array in place) ──
+    auto needArray = [](const std::vector<ValuePtr>& a, const char* fn) -> ValuePtr {
+        if (a.empty() || a[0]->type != ValueType::ARRAY) throw std::runtime_error(std::string(fn) + "() needs an array as first argument");
+        return a[0];
+    };
+    auto defIfMissing = [&](const std::string& name, NativeFunction fn) {
+        if (!globalEnv_->get(name)) def(name, std::move(fn));
+    };
+    defIfMissing("push", [needArray](std::vector<ValuePtr> a) -> ValuePtr {
+        auto arr = needArray(a, "push");
+        for (size_t i = 1; i < a.size(); ++i) arr->arrayValue.push_back(a[i]);
+        return Value::makeInt((int64_t)arr->arrayValue.size());
+    });
+    defIfMissing("pop", [needArray](std::vector<ValuePtr> a) -> ValuePtr {
+        auto arr = needArray(a, "pop");
+        if (arr->arrayValue.empty()) return Value::makeNull();
+        auto v = arr->arrayValue.back();
+        arr->arrayValue.pop_back();
+        return v;
+    });
+    defIfMissing("shift", [needArray](std::vector<ValuePtr> a) -> ValuePtr {
+        auto arr = needArray(a, "shift");
+        if (arr->arrayValue.empty()) return Value::makeNull();
+        auto v = arr->arrayValue.front();
+        arr->arrayValue.erase(arr->arrayValue.begin());
+        return v;
+    });
+    defIfMissing("unshift", [needArray](std::vector<ValuePtr> a) -> ValuePtr {
+        auto arr = needArray(a, "unshift");
+        arr->arrayValue.insert(arr->arrayValue.begin(), a.begin() + 1, a.end());
+        return Value::makeInt((int64_t)arr->arrayValue.size());
+    });
+    defIfMissing("reverse", [](std::vector<ValuePtr> a) -> ValuePtr {
+        if (a.empty()) return Value::makeNull();
+        if (a[0]->type == ValueType::STRING) return Value::makeString(std::string(a[0]->stringValue.rbegin(), a[0]->stringValue.rend()));
+        if (a[0]->type != ValueType::ARRAY) throw std::runtime_error("reverse() needs an array or string");
+        return Value::makeArray(std::vector<ValuePtr>(a[0]->arrayValue.rbegin(), a[0]->arrayValue.rend()));
+    });
+    defIfMissing("sort", [this, needArray](std::vector<ValuePtr> a) -> ValuePtr {
+        auto arr = needArray(a, "sort");
+        std::vector<ValuePtr> out = arr->arrayValue;
+        if (a.size() > 1) {
+            ValuePtr cmp = a[1];
+            std::stable_sort(out.begin(), out.end(), [&](const ValuePtr& x, const ValuePtr& y) {
+                return callFunction(cmp, {x, y}, globalEnv_)->toNumber() < 0;
+            });
+        } else {
+            std::stable_sort(out.begin(), out.end(), [](const ValuePtr& x, const ValuePtr& y) {
+                bool nx = x->type == ValueType::INTEGER || x->type == ValueType::FLOAT;
+                bool ny = y->type == ValueType::INTEGER || y->type == ValueType::FLOAT;
+                if (nx && ny) return x->toNumber() < y->toNumber();
+                return x->toString() < y->toString();
+            });
+        }
+        return Value::makeArray(out);
+    });
+    defIfMissing("slice", [](std::vector<ValuePtr> a) -> ValuePtr {
+        if (a.empty()) return Value::makeNull();
+        int64_t n = a[0]->type == ValueType::STRING ? (int64_t)a[0]->stringValue.size()
+                  : a[0]->type == ValueType::ARRAY ? (int64_t)a[0]->arrayValue.size() : -1;
+        if (n < 0) throw std::runtime_error("slice() needs an array or string");
+        auto clampIdx = [n](int64_t i) { if (i < 0) i += n; return std::max<int64_t>(0, std::min(i, n)); };
+        int64_t s = a.size() > 1 ? clampIdx(a[1]->toInt()) : 0;
+        int64_t e = a.size() > 2 ? clampIdx(a[2]->toInt()) : n;
+        if (e < s) e = s;
+        if (a[0]->type == ValueType::STRING) return Value::makeString(a[0]->stringValue.substr((size_t)s, (size_t)(e - s)));
+        return Value::makeArray(std::vector<ValuePtr>(a[0]->arrayValue.begin() + s, a[0]->arrayValue.begin() + e));
+    });
+    defIfMissing("includes", [](std::vector<ValuePtr> a) -> ValuePtr {
+        if (a.size() < 2) return Value::makeBool(false);
+        if (a[0]->type == ValueType::STRING) return Value::makeBool(a[0]->stringValue.find(a[1]->toString()) != std::string::npos);
+        if (a[0]->type == ValueType::ARRAY) {
+            for (auto& v : a[0]->arrayValue) if (valuesEqual(v, a[1])) return Value::makeBool(true);
+            return Value::makeBool(false);
+        }
+        if (a[0]->type == ValueType::OBJECT || a[0]->type == ValueType::HASHMAP) return Value::makeBool(a[0]->objectValue.count(a[1]->toString()) > 0);
+        return Value::makeBool(false);
+    });
+    // indexOf: arrays as well as strings
+    if (auto strIndexOf = globalEnv_->get("indexOf")) {
+        def("indexOf", [this, strIndexOf](std::vector<ValuePtr> a) -> ValuePtr {
+            if (!a.empty() && a[0]->type == ValueType::ARRAY) {
+                for (size_t i = 0; a.size() > 1 && i < a[0]->arrayValue.size(); ++i)
+                    if (valuesEqual(a[0]->arrayValue[i], a[1])) return Value::makeInt((int64_t)i);
+                return Value::makeInt(-1);
+            }
+            return callFunction(strIndexOf, a, globalEnv_);
+        });
+    }
+
+    // typeOf(x) — JavaScript-style typeof(): integers and floats are both "number"
+    if (auto to = globalEnv_->get("typeof")) {
+        def("typeOf", [this, to](std::vector<ValuePtr> a) -> ValuePtr {
+            ValuePtr t = callFunction(to, a, globalEnv_);
+            std::string s = t ? t->toString() : "";
+            if (s == "integer" || s == "float") return Value::makeString("number");
+            return t;
+        });
+    }
+    // instance(obj, Class) — alias of instanceof()
+    if (auto io = globalEnv_->get("instanceof")) globalEnv_->define("instance", io);
+
+    // debug(a, b, ...) — print values with their location to stderr
+    def("debug", [where](std::vector<ValuePtr> args) -> ValuePtr {
+        std::cout.flush();
+        std::cerr << "\033[36m[debug " << where() << "]\033[0m";
+        for (auto& a : args) {
+            std::string t;
+            switch (a->type) {
+                case ValueType::INTEGER: t = "int"; break;   case ValueType::FLOAT: t = "float"; break;
+                case ValueType::STRING: t = "string"; break; case ValueType::BOOLEAN: t = "bool"; break;
+                case ValueType::ARRAY: t = "array"; break;   case ValueType::OBJECT: t = "object"; break;
+                case ValueType::NULL_VALUE: t = "null"; break; default: t = "value"; break;
+            }
+            std::cerr << " " << a->toString() << " \033[90m(" << t << ")\033[0m";
+        }
+        std::cerr << std::endl;
+        return args.empty() ? Value::makeNone() : args.back();
+    });
+
+    // stacktrace() — the current call stack as a string
+    def("stacktrace", [this](std::vector<ValuePtr>) -> ValuePtr {
+        std::ostringstream os;
+        printStackTrace(os, t_stack);
+        return Value::makeString(os.str());
+    });
+
+    // breakpoint() — stop here in the interactive debugger (vsdb)
+    def("breakpoint", [this](std::vector<ValuePtr>) -> ValuePtr {
+        auto node = std::make_shared<ASTNode>();
+        if (t_curTok) node->token = *t_curTok;
+        debugPrompt(node, globalEnv_, "breakpoint()");
+        return Value::makeNone();
+    });
+
+    // test(name, fn) — run fn, report PASS/FAIL, keep going
+    def("test", [this](std::vector<ValuePtr> args) -> ValuePtr {
+        std::string name = args.size() > 0 ? args[0]->toString() : "test";
+        if (args.size() < 2) throw std::runtime_error("test(name, fn) needs a function");
+        try {
+            callFunction(args[1], {}, globalEnv_);
+            ++testsPassed_;
+            std::cout << "  \033[32mPASS\033[0m " << name << std::endl;
+        } catch (const std::exception& e) {
+            ++testsFailed_;
+            std::cout << "  \033[31mFAIL\033[0m " << name << ": " << e.what() << std::endl;
+        }
+        return Value::makeNone();
+    });
+
+    // assertEqual(actual, expected, message?)
+    def("assertEqual", [](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.size() < 2) throw std::runtime_error("assertEqual(actual, expected) needs two values");
+        if (!valuesEqual(args[0], args[1])) {
+            std::string msg = "assertEqual failed: expected " + args[1]->toString() + " but got " + args[0]->toString();
+            if (args.size() > 2) msg += " - " + args[2]->toString();
+            throw std::runtime_error(msg);
+        }
+        return Value::makeBool(true);
+    });
+
+    // assertThrows(fn, message?) — fn must raise an error
+    def("assertThrows", [this](std::vector<ValuePtr> args) -> ValuePtr {
+        if (args.empty()) throw std::runtime_error("assertThrows(fn) needs a function");
+        bool threw = false;
+        try { callFunction(args[0], {}, globalEnv_); } catch (const std::exception&) { threw = true; }
+        if (!threw) throw std::runtime_error("assertThrows failed: no error was raised" +
+                                             (args.size() > 1 ? " - " + args[1]->toString() : std::string()));
+        return Value::makeBool(true);
+    });
 }
 
 void Runtime::registerModuleBuiltins() {

@@ -1,4 +1,6 @@
 #include "parser.h"
+#include <cctype>
+#include <unordered_set>
 #include <algorithm>
 #include <sstream>
 
@@ -112,6 +114,16 @@ ASTNodePtr Parser::parseStatement() {
     // Control flow
     if (check(TokenType::KW_IF)) return parseIfStatement();
     if (check(TokenType::KW_WHILE)) return parseWhileStatement();
+    // forever { ... }  — an endless loop, leave it with break/return
+    if (check(TokenType::KW_FOREVER) && peek().type == TokenType::LBRACE) {
+        auto node = makeNode(NodeType::WHILE_STATEMENT, current());
+        advance();
+        auto cond = makeNode(NodeType::BOOLEAN_LITERAL, node->token);
+        cond->boolValue = true;
+        node->condition = cond;
+        node->body = parseBlock();
+        return node;
+    }
     if (check(TokenType::KW_FOR)) return parseForStatement();
     if (check(TokenType::KW_FOREACH)) return parseForeachStatement();
     if (check(TokenType::KW_RETURN)) return parseReturnStatement();
@@ -164,6 +176,19 @@ ASTNodePtr Parser::parseBlockOrStatement() {
     return block;
 }
 
+// A name position (function, method, property) accepts keywords too:
+// `func add(x, y)`, `obj.replace(...)`.
+std::string Parser::expectName(const std::string& msg) {
+    const Token& t = current();
+    if (t.type == TokenType::IDENTIFIER ||
+        (!t.value.empty() && (std::isalpha((unsigned char)t.value[0]) || t.value[0] == '_') &&
+         t.type != TokenType::STRING && t.type != TokenType::INTEGER && t.type != TokenType::FLOAT &&
+         t.type != TokenType::BOOLEAN && t.type != TokenType::NULL_LITERAL)) {
+        return advance().value;
+    }
+    return expect(TokenType::IDENTIFIER, msg).value;
+}
+
 ASTNodePtr Parser::parseSettingsDeclaration() {
     auto node = makeNode(NodeType::SETTINGS_DECLARATION, current());
     std::string content = advance().value;
@@ -176,7 +201,8 @@ ASTNodePtr Parser::parseSettingsDeclaration() {
     // Split by comma
     std::istringstream ss(content);
     std::string pair;
-    while (std::getline(ss, pair, ',')) {
+    const char sepChar = content.find('\x1F') != std::string::npos ? '\x1F' : ',';   // block form uses \x1F
+    while (std::getline(ss, pair, sepChar)) {
         size_t eq = pair.find('=');
         size_t col = pair.find(':');
         size_t sep = (eq != std::string::npos) ? eq : col;
@@ -305,9 +331,9 @@ ASTNodePtr Parser::parseImportStatement() {
 ASTNodePtr Parser::parseFunctionDeclaration() {
     auto node = makeNode(NodeType::FUNCTION_DECLARATION, current());
     advance(); // skip 'function'
-    node->name = expect(TokenType::IDENTIFIER, "Expected function name").value;
+    node->name = expectName("Expected function name");
     expect(TokenType::LPAREN, "Expected '('");
-    node->params = parseParameterList();
+    node->params = parseParameterList(); node->paramDefaults = lastDefaults_;
     expect(TokenType::RPAREN, "Expected ')'");
     node->body = parseBlock();
     return node;
@@ -341,7 +367,7 @@ ASTNodePtr Parser::parseClassDeclaration() {
             advance();
             auto ctor = makeNode(NodeType::CONSTRUCTOR_DECLARATION);
             expect(TokenType::LPAREN, "Expected '('");
-            ctor->params = parseParameterList();
+            ctor->params = parseParameterList(); ctor->paramDefaults = lastDefaults_;
             expect(TokenType::RPAREN, "Expected ')'");
             ctor->body = parseBlock();
             node->constructorNode = ctor;
@@ -353,19 +379,25 @@ ASTNodePtr Parser::parseClassDeclaration() {
                 advance();
                 auto ctor = makeNode(NodeType::CONSTRUCTOR_DECLARATION);
                 expect(TokenType::LPAREN, "Expected '('");
-                ctor->params = parseParameterList();
+                ctor->params = parseParameterList(); ctor->paramDefaults = lastDefaults_;
                 expect(TokenType::RPAREN, "Expected ')'");
                 ctor->body = parseBlock();
                 node->constructorNode = ctor;
             } else {
                 auto method = makeNode(NodeType::METHOD_DECLARATION);
                 method->accessModifier = access;
-                method->name = expect(TokenType::IDENTIFIER, "Expected method name").value;
+                method->name = expectName("Expected method name");
                 expect(TokenType::LPAREN, "Expected '('");
-                method->params = parseParameterList();
+                method->params = parseParameterList(); method->paramDefaults = lastDefaults_;
                 expect(TokenType::RPAREN, "Expected ')'");
                 method->body = parseBlock();
-                node->methods.push_back(method);
+                if (method->name == "init" && !node->constructorNode) {
+                    // `func init(...)` is a constructor too
+                    method->type = NodeType::CONSTRUCTOR_DECLARATION;
+                    node->constructorNode = method;
+                } else {
+                    node->methods.push_back(method);
+                }
             }
         }
         skipStatementTerminators();
@@ -387,9 +419,9 @@ ASTNodePtr Parser::parseRuntimeFunction() {
     auto node = makeNode(NodeType::RUNTIME_FUNCTION, current());
     advance(); // skip 'runtime'
     advance(); // skip 'function'
-    node->name = expect(TokenType::IDENTIFIER, "Expected function name").value;
+    node->name = expectName("Expected function name");
     expect(TokenType::LPAREN, "Expected '('");
-    node->params = parseParameterList();
+    node->params = parseParameterList(); node->paramDefaults = lastDefaults_;
     expect(TokenType::RPAREN, "Expected ')'");
     node->body = parseBlock();
     return node;
@@ -737,8 +769,8 @@ ASTNodePtr Parser::parseExpressionStatement() {
     
     // Check for compound assignment
     if ((check(TokenType::PLUS_ASSIGN) || check(TokenType::MINUS_ASSIGN) ||
-         check(TokenType::STAR_ASSIGN) || check(TokenType::SLASH_ASSIGN)) &&
-        (expr->type == NodeType::IDENTIFIER || expr->type == NodeType::MEMBER_EXPR)) {
+         check(TokenType::STAR_ASSIGN) || check(TokenType::SLASH_ASSIGN) || check(TokenType::PERCENT_ASSIGN)) &&
+        (expr->type == NodeType::IDENTIFIER || expr->type == NodeType::MEMBER_EXPR || expr->type == NodeType::INDEX_EXPR)) {
         auto node = makeNode(NodeType::COMPOUND_ASSIGNMENT);
         node->op = advance().value;
         node->left = expr;
@@ -968,6 +1000,15 @@ ASTNodePtr Parser::parseCall() {
     auto expr = parsePrimary();
     
     while (true) {
+        // Method chains may continue on the next line:
+        //   new QueryBuilder()
+        //       .table("users")
+        if (check(TokenType::NEWLINE)) {
+            size_t la = pos_;
+            while (la < tokens_.size() && tokens_[la].type == TokenType::NEWLINE) ++la;
+            if (la < tokens_.size() && (tokens_[la].type == TokenType::DOT || tokens_[la].type == TokenType::OPTIONAL_CHAIN))
+                pos_ = la;
+        }
         if (check(TokenType::LPAREN)) {
             advance();
             auto call = makeNode(NodeType::CALL_EXPR);
@@ -986,7 +1027,7 @@ ASTNodePtr Parser::parseCall() {
                  static_cast<int>(current().type) <= static_cast<int>(TokenType::KW_INSERT))) {
                 member->memberName = advance().value;
             } else {
-                member->memberName = expect(TokenType::IDENTIFIER, "Expected property name").value;
+                member->memberName = expectName("Expected property name");
             }
             expr = member;
         } else if (check(TokenType::LBRACKET)) {
@@ -1080,6 +1121,9 @@ ASTNodePtr Parser::parsePrimary() {
         return parseBlock();
     }
     
+    // Arrow function:  (a, b) => expr   |   (a) => { ... }   |   x => expr
+    if (isArrowLambdaStart()) return parseArrowLambda();
+
     // Parenthesized expression
     if (match(TokenType::LPAREN)) {
         auto expr = parseExpression();
@@ -1087,10 +1131,26 @@ ASTNodePtr Parser::parsePrimary() {
         return expr;
     }
     
+    // A keyword directly followed by '(' in expression position is a call to a
+    // function of that name (builtins such as replace(), instance(), add()).
+    {
+        static const std::unordered_set<std::string> exprKeywords = {
+            "function", "func", "fn", "new", "this", "super", "typeof", "lambda", "if", "match",
+            "switch", "await", "async", "not", "and", "or", "in", "true", "false", "null", "none"};
+        const Token& t = current();
+        if (t.type != TokenType::IDENTIFIER && t.type != TokenType::STRING && peek().type == TokenType::LPAREN &&
+            !t.value.empty() && std::isalpha((unsigned char)t.value[0]) && !exprKeywords.count(t.value)) {
+            auto node = makeNode(NodeType::IDENTIFIER, current());
+            node->name = advance().value;
+            return node;
+        }
+    }
+
     // Identifier (and keywords that can be used as identifiers in expressions)
     if (check(TokenType::IDENTIFIER) || check(TokenType::KW_SERVER) || check(TokenType::KW_CLIENT)
         || check(TokenType::KW_FILE) || check(TokenType::KW_MODULE) || check(TokenType::KW_DEFAULT)
-        || check(TokenType::KW_DELETE) || check(TokenType::KW_IMPORT)) {
+        || check(TokenType::KW_DELETE) || check(TokenType::KW_IMPORT)
+        || check(TokenType::KW_REPLACE) || check(TokenType::KW_ADD) || check(TokenType::KW_INSERT)) {
         auto node = makeNode(NodeType::IDENTIFIER, current());
         node->name = advance().value;
         return node;
@@ -1116,7 +1176,7 @@ ASTNodePtr Parser::parseObjectLiteral() {
             if (tok.type >= TokenType::KW_IF && tok.type <= TokenType::KW_INSERT) {
                 key = advance().value;
             } else {
-                key = expect(TokenType::IDENTIFIER, "Expected property name").value;
+                key = expectName("Expected property name");
             }
         }
         expect(TokenType::COLON, "Expected ':'");
@@ -1156,11 +1216,49 @@ ASTNodePtr Parser::parseArrayLiteral() {
     return node;
 }
 
+bool Parser::isArrowLambdaStart() const {
+    auto at = [&](size_t i) { return pos_ + i < tokens_.size() ? tokens_[pos_ + i].type : TokenType::END_OF_FILE; };
+    if (at(0) == TokenType::IDENTIFIER) return at(1) == TokenType::FAT_ARROW;
+    if (at(0) != TokenType::LPAREN) return false;
+    size_t i = 1;
+    while (at(i) == TokenType::IDENTIFIER || at(i) == TokenType::COMMA || at(i) == TokenType::NEWLINE) ++i;
+    return at(i) == TokenType::RPAREN && at(i + 1) == TokenType::FAT_ARROW;
+}
+
+ASTNodePtr Parser::parseArrowLambda() {
+    auto node = makeNode(NodeType::LAMBDA_EXPR, current());
+    if (check(TokenType::IDENTIFIER)) {
+        node->params.push_back(advance().value);
+    } else {
+        expect(TokenType::LPAREN, "Expected '('");
+        while (check(TokenType::NEWLINE)) advance();
+        while (!check(TokenType::RPAREN) && !isAtEnd()) {
+            node->params.push_back(expect(TokenType::IDENTIFIER, "Expected parameter name").value);
+            while (check(TokenType::NEWLINE)) advance();
+            if (!check(TokenType::RPAREN)) expect(TokenType::COMMA, "Expected ','");
+            while (check(TokenType::NEWLINE)) advance();
+        }
+        expect(TokenType::RPAREN, "Expected ')'");
+    }
+    expect(TokenType::FAT_ARROW, "Expected '=>'");
+    if (check(TokenType::LBRACE)) {
+        node->body = parseBlock();
+    } else {
+        // expression body: wrap as { return expr }
+        auto ret = makeNode(NodeType::RETURN_STATEMENT, current());
+        ret->left = parseExpression();
+        auto block = makeNode(NodeType::BLOCK, ret->token);
+        block->children.push_back(ret);
+        node->body = block;
+    }
+    return node;
+}
+
 ASTNodePtr Parser::parseLambda() {
     auto node = makeNode(NodeType::LAMBDA_EXPR, current());
     advance(); // skip 'function'
     expect(TokenType::LPAREN, "Expected '('");
-    node->params = parseParameterList();
+    node->params = parseParameterList(); node->paramDefaults = lastDefaults_;
     expect(TokenType::RPAREN, "Expected ')'");
     node->body = parseBlock();
     return node;
@@ -1168,8 +1266,18 @@ ASTNodePtr Parser::parseLambda() {
 
 std::vector<std::string> Parser::parseParameterList() {
     std::vector<std::string> params;
+    lastDefaults_.clear();
     while (!check(TokenType::RPAREN) && !isAtEnd()) {
-        params.push_back(expect(TokenType::IDENTIFIER, "Expected parameter name").value);
+        if (match(TokenType::SPREAD)) {
+            // rest parameter: func sum(...nums) — collects the remaining arguments
+            params.push_back("..." + expectName("Expected parameter name"));
+            lastDefaults_.resize(params.size());
+            break;
+        }
+        params.push_back(expectName("Expected parameter name"));
+        // default value:  func greet(name, prefix = "Hello")
+        if (match(TokenType::ASSIGN)) lastDefaults_.resize(params.size()), lastDefaults_.back() = parseExpression();
+        else lastDefaults_.resize(params.size());
         if (!check(TokenType::RPAREN)) {
             expect(TokenType::COMMA, "Expected ','");
         }
