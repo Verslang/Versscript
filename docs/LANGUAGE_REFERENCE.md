@@ -198,7 +198,7 @@ toBool(1)         § true
 ## Control Flow
 
 ### If / Else
-```versscript
+```versscript norun
 if (score >= 90) {
     println("A")
 } else if (score >= 80) {
@@ -337,7 +337,7 @@ println(cat.speak())
 ```
 
 ### Inheritance
-```versscript
+```versscript norun
 class Dog extends Animal {
     func constructor(name) {
         super.constructor(name, "Woof")
@@ -520,7 +520,7 @@ SyntaxError: Unexpected token ':' at server.vs:42:15
 ## Modules
 
 ### Import
-```versscript
+```versscript norun
 § Import built-in module
 import crypto
 
@@ -568,7 +568,7 @@ See [MODULES.md](MODULES.md) for full module documentation.
 
 Import third-party modules published by community authors:
 
-```versscript
+```versscript norun
 import @author:modulename
 import @lonidev:utils -as u
 ```
@@ -592,7 +592,7 @@ vs_modules/@yourname/modulename/main.vs
 ```
 
 In `main.vs`, use the `exports` object to expose your module's API:
-```versscript
+```versscript norun
 // vs_modules/@yourname/utils/main.vs
 <settings: commentMode=javascript>
 
@@ -608,7 +608,7 @@ exports.add = func(a, b) {
 ```
 
 You can also use `module.exports` for a complete replacement:
-```versscript
+```versscript norun
 module.exports = {
     greet: func(name) { return "Hello, " + name + "!" },
     version: "1.0.0"
@@ -618,7 +618,7 @@ module.exports = {
 ### Using `require()` for Local Modules
 
 For project-internal modules, use `require()` instead of `import`:
-```versscript
+```versscript norun
 var helpers = require("./lib/helpers")
 var config = require("./config")
 
@@ -683,30 +683,24 @@ delete temp
 
 ## Permissions
 
-Control script capabilities:
+Control script capabilities. Names are dotted; a parent grants its children and the most specific rule wins:
 
 ```versscript
 Permissions {
-    allow fileRead
-    allow fileWrite
-    allow network
-    deny exec
+    allow file
+    deny file.delete
+    allow net.http
 }
+println("granted")
 
-§ Available permissions include:
-§ fileRead, fileWrite, fileDelete, fileList
-§ network, httpGet, httpPost, httpFetch
-§ exec, env, processInfo
-§ serverCreate, serverListen, clientConnect
-§ dbRead, dbWrite, dbDelete
-§ memoryAlloc, memoryFree
-§ instanceCreate, instanceStop
-§ cryptoHash, cryptoRandom
-§ moduleLoad, import
-§ ... and more
+§ Names include:
+§ file.read, file.write, file.delete, file.execute
+§ net.http, net.download, net.tcp.connect, net.tcp.listen, net.udp
+§ input.keyboard, input.mouse, input.gamepad, input.hotkey
+§ sys.clipboard.read, sys.clipboard.write, memory.allocate
 ```
 
-See [PERMISSIONS.md](PERMISSIONS.md) for the full list.
+See [Permissions](permissions.md) for the full list and what is not gated.
 
 ---
 
@@ -788,7 +782,7 @@ This creates:
 - `vs_modules/` — community modules directory
 
 **Access in scripts:**
-```versscript
+```versscript norun
 § project is available globally (no import needed)
 println(project.name)       § "my-project"
 println(project.version)    § "1.0.0"
@@ -971,7 +965,7 @@ verss compile app.vs --nowindow
 | `pipe(val, ...fns)` | Pipe value through functions |
 | `compose(...fns)` | Compose functions right-to-left |
 
-```versscript
+```versscript norun
 // Using require() for local modules
 var utils = require("./lib/helpers")
 println(utils.greet("World"))
@@ -983,7 +977,7 @@ module.exports = {
 }
 ```
 
-```versscript
+```versscript norun
 <settings:
   CommentMode: "double-slash"
   Permissions: net.download, file.execute
@@ -1045,7 +1039,7 @@ println(output)
 
 All community modules (`vs_modules/`) **must** include a `<settings:>` block. Without it, the module will fail to load with an error.
 
-```versscript
+```versscript norun
 // vs_modules/@author/mymodule/main.vs
 <settings:
   CommentMode: "double-slash"

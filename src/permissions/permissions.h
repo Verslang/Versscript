@@ -49,6 +49,8 @@ public:
 
 private:
     std::unordered_set<std::string> granted_;
+    std::unordered_set<std::string> denied_;   // explicit "deny x" rules
+    int decide(const std::string& perm) const;  // 1 granted, 0 denied/unknown
     bool override_ = false;
     std::unordered_set<int> allowedPorts_;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> moduleSettings_;

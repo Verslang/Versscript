@@ -1041,7 +1041,7 @@ static int runVtile(const std::string& path, bool devMode, bool debugMode,
                 return 1;
             }
             std::string cmd = vmod::quoteArg(compiler.string()) + " " + vmod::quoteArg(src.string()) +
-                              " --format dll -o " + vmod::quoteArg(dll.string());
+                              " --format dll -q -o " + vmod::quoteArg(dll.string());
             std::cout.flush();
             std::cerr << "\033[36m[vtile]\033[0m compiling " << vlBlocks << " verslang block(s) -> " << dll.string() << std::endl;
             int crc = vmod::system(cmd);

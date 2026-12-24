@@ -77,12 +77,20 @@ h2:hover .anchor, h3:hover .anchor { opacity: 1; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 32px 0; }
 strong { color: var(--text); }
 
-code { font: 13.5px/1.5 var(--mono); background: var(--raise); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; color: #e9dcc9; }
+code { font: 13.5px/1.5 var(--mono); font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; background: var(--raise); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; color: #e9dcc9; }
 pre {
   margin: 16px 0 20px; padding: 16px 18px; overflow-x: auto;
   background: var(--code-bg); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px;
 }
 pre code { background: none; border: 0; padding: 0; color: #d7dce5; font-size: 13.5px; }
+
+/* program output (```text) gets a quieter look and a label; ```text norun (commands) does not */
+pre:has(> code.language-text) { border-left-color: var(--line); background: #0e1117; }
+pre:has(> code.language-text:not(.norun))::before {
+  content: "output"; display: block; margin-bottom: 6px;
+  font: 600 10.5px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--faint);
+}
+pre:has(> code.language-text) code { color: #b9c0cc; }
 
 blockquote {
   margin: 18px 0; padding: 10px 16px; border-radius: 6px;

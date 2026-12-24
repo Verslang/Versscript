@@ -220,6 +220,22 @@ ASTNodePtr Parser::parseSettingsDeclaration() {
     return node;
 }
 
+// Permission names are dotted ("file.read", "net.tcp.listen") but arrive as
+// several tokens: glue "a" "." "b" back together, and treat commas as spaces.
+void Parser::appendPermToken(std::string& spec) {
+    const Token& t = current();
+    if (t.type == TokenType::DOT) {
+        if (!spec.empty() && spec.back() == ' ') spec.pop_back();
+        spec += ".";
+    } else if (t.type == TokenType::COMMA) {
+        if (spec.empty() || spec.back() != ' ') spec += " ";
+    } else {
+        spec += t.value;
+        if (peek().type != TokenType::DOT) spec += " ";
+    }
+    advance();
+}
+
 ASTNodePtr Parser::parsePermissionsDeclaration() {
     auto node = makeNode(NodeType::PERMISSIONS_DECLARATION, current());
     int startLine = current().line;
@@ -232,8 +248,7 @@ ASTNodePtr Parser::parsePermissionsDeclaration() {
         while (!isAtEnd() && !check(TokenType::RBRACE)) {
             skipStatementTerminators();
             if (check(TokenType::RBRACE)) break;
-            permSpec += current().value + " ";
-            advance();
+            appendPermToken(permSpec);
             // Consume semicolons as delimiters within the block
             if (check(TokenType::SEMICOLON)) advance();
         }
@@ -251,8 +266,7 @@ ASTNodePtr Parser::parsePermissionsDeclaration() {
     std::string permSpec;
     while (!isAtEnd() && !check(TokenType::SEMICOLON) && !check(TokenType::SECTION_SIGN)
            && current().line == startLine) {
-        permSpec += current().value + " ";
-        advance();
+        appendPermToken(permSpec);
     }
     node->stringValue = permSpec;
     return node;
@@ -323,6 +337,11 @@ ASTNodePtr Parser::parseImportStatement() {
         } else {
             throw std::runtime_error("Expected module name (got '" + current().value + "')");
         }
+    }
+    // import name -as alias  /  import name as alias  (every form)
+    if (node->alias.empty() && node->type != NodeType::IMPORT_FILE) {
+        if (check(TokenType::MINUS) && peek().value == "as") { advance(); advance(); node->alias = expectName("Expected alias"); }
+        else if (current().value == "as" && current().line == node->token.line) { advance(); node->alias = expectName("Expected alias"); }
     }
     
     return node;
@@ -645,6 +664,9 @@ ASTNodePtr Parser::parseForeachStatement() {
     auto node = makeNode(NodeType::FOREACH_STATEMENT, current());
     advance(); // skip 'foreach'
     expect(TokenType::LPAREN, "Expected '('");
+    // foreach (x in list) and foreach (var x in list) / (let x in list)
+    if (check(TokenType::KW_VAR) || (check(TokenType::IDENTIFIER) && current().value == "let" &&
+                                     peek().type == TokenType::IDENTIFIER)) advance();
     node->name = expect(TokenType::IDENTIFIER, "Expected variable name").value;
     expect(TokenType::KW_IN, "Expected 'in'");
     node->condition = parseExpression(); // the iterable
@@ -755,13 +777,14 @@ ASTNodePtr Parser::parseVarDeclaration(bool isConst) {
 }
 
 ASTNodePtr Parser::parseExpressionStatement() {
+    const Token startTok = current();   // statements report the line they start on
     auto expr = parseExpression();
     
     // Check for assignment: identifier = expr
     if (check(TokenType::ASSIGN) && (expr->type == NodeType::IDENTIFIER || 
         expr->type == NodeType::MEMBER_EXPR || expr->type == NodeType::INDEX_EXPR)) {
         advance(); // skip '='
-        auto node = makeNode(NodeType::ASSIGNMENT);
+        auto node = makeNode(NodeType::ASSIGNMENT, startTok);
         node->left = expr;
         node->right = parseExpression();
         return node;
@@ -771,14 +794,14 @@ ASTNodePtr Parser::parseExpressionStatement() {
     if ((check(TokenType::PLUS_ASSIGN) || check(TokenType::MINUS_ASSIGN) ||
          check(TokenType::STAR_ASSIGN) || check(TokenType::SLASH_ASSIGN) || check(TokenType::PERCENT_ASSIGN)) &&
         (expr->type == NodeType::IDENTIFIER || expr->type == NodeType::MEMBER_EXPR || expr->type == NodeType::INDEX_EXPR)) {
-        auto node = makeNode(NodeType::COMPOUND_ASSIGNMENT);
+        auto node = makeNode(NodeType::COMPOUND_ASSIGNMENT, startTok);
         node->op = advance().value;
         node->left = expr;
         node->right = parseExpression();
         return node;
     }
     
-    auto stmt = makeNode(NodeType::EXPRESSION_STMT);
+    auto stmt = makeNode(NodeType::EXPRESSION_STMT, startTok);
     stmt->left = expr;
     return stmt;
 }

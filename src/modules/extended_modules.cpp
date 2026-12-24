@@ -3978,6 +3978,23 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     defFn(envMod, "has", [](std::vector<ValuePtr> args) -> ValuePtr {
         return Value::makeBool(std::getenv(args[0]->toString().c_str()) != nullptr);
     });
+    // env.keys() - names of all environment variables of this process
+    defFn(envMod, "keys", [](std::vector<ValuePtr>) -> ValuePtr {
+        auto arr = Value::makeArray();
+#ifdef _WIN32
+        char** e = _environ;
+#else
+        extern char** environ;
+        char** e = environ;
+#endif
+        for (; e && *e; ++e) {
+            std::string kv = *e;
+            auto eq = kv.find('=', 1);                    // Windows has "=C:=..." entries
+            if (eq == std::string::npos || kv[0] == '=') continue;
+            arr->arrayValue.push_back(Value::makeString(kv.substr(0, eq)));
+        }
+        return arr;
+    });
     env->define("env", envMod);
     
     // Shell module
@@ -5677,7 +5694,18 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         std::string jsonArgs = "[";
         for (size_t i = 2; i < args.size(); i++) {
             if (i > 2) jsonArgs += ",";
-            jsonArgs += "\"" + args[i]->toString() + "\"";
+            jsonArgs += "\"";
+            for (char c : args[i]->toString()) {          // JSON string escapes
+                switch (c) {
+                    case '"':  jsonArgs += "\\\""; break;
+                    case '\\': jsonArgs += "\\\\"; break;
+                    case '\n': jsonArgs += "\\n"; break;
+                    case '\r': jsonArgs += "\\r"; break;
+                    case '\t': jsonArgs += "\\t"; break;
+                    default:   jsonArgs += c;
+                }
+            }
+            jsonArgs += "\"";
         }
         jsonArgs += "]";
         

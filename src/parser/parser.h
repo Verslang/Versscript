@@ -98,6 +98,7 @@ private:
     ASTNodePtr parseLambda();
     bool isArrowLambdaStart() const;
     std::string expectName(const std::string& msg);
+    void appendPermToken(std::string& spec);
     // Nodes made without an explicit token get the current token's location,
     // so runtime errors and stack traces can always point at a source line.
     ASTNodePtr makeNode(NodeType type) { return versscript::makeNode(type, current()); }

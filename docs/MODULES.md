@@ -4,7 +4,7 @@
 
 Versscript includes several built-in modules for common tasks. Import them with:
 
-```versscript
+```versscript norun
 import moduleName
 § or
 import module:moduleName
@@ -86,7 +86,7 @@ import server
 | `server.stop(srv)` | Stop server | `server.stop(app)` |
 
 ### Example
-```versscript
+```versscript norun
 import server
 
 var app = server.create(3000)
@@ -197,6 +197,7 @@ import html
 
 ### Example
 ```versscript
+Permissions { allow file }
 import html
 
 var page = html.document("My Site",
@@ -236,6 +237,7 @@ import css
 | `css.minify(css)` | Basic CSS minification | `css.minify(stylesheet)` |
 | `css.codeblock(css, title?, bodyHtml?)` | Preview CSS in browser | `css.codeblock("h1{color:red}", "Preview", "<h1>Hi</h1>")` |
 ```versscript
+Permissions { allow file }
 import css
 
 var styles = css.build([
@@ -324,6 +326,7 @@ import cpp
 ### Creating a C++ Module
 1. Generate boilerplate:
 ```versscript
+Permissions { allow file }
 import cpp
 file.write("mymodule.cpp", cpp.boilerplate())
 ```
@@ -391,6 +394,7 @@ File operations are available through the `file` namespace (built-in, no import 
 
 ### Example
 ```versscript
+Permissions { allow file }
 file.write("output.txt", "Hello, Versscript!")
 var content = file.read("output.txt")
 println(content)
@@ -698,7 +702,7 @@ After `window.create()`, the returned window object has:
 | `win.close()` | Close the window |
 
 ### Example: GUI Application
-```versscript
+```versscript norun
 import window
 
 // Simple app with custom HTML/CSS/JS
@@ -711,7 +715,7 @@ window.app({
 ```
 
 ### Example: File Operations
-```versscript
+```versscript norun
 import window
 
 // Pick a file
@@ -745,7 +749,7 @@ vs_modules/@yourname/modulename/
 ### Exporting
 
 Use the `exports` object to expose your module's API:
-```versscript
+```versscript norun
 <settings: commentMode=javascript>
 
 exports.version = "1.0.0"
@@ -760,7 +764,7 @@ exports.add = func(a, b) {
 ```
 
 Or use `module.exports` for a full replacement:
-```versscript
+```versscript norun
 module.exports = {
     greet: func(name) { return "Hello!" },
     version: "2.0.0"
@@ -770,7 +774,7 @@ module.exports = {
 ### Using `require()` for Sub-Modules
 
 Within your module, use `require()` to load other `.vs` files:
-```versscript
+```versscript norun
 var helpers = require("./helpers")
 var config = require("./config")
 
@@ -800,7 +804,7 @@ These functions are available globally (no import needed):
 
 ### Example: Full Module
 
-```versscript
+```versscript norun
 // vs_modules/@lonidev/mathutils/main.vs
 <settings: commentMode=javascript>
 
@@ -831,7 +835,7 @@ exports.isPrime = func(n) {
 ```
 
 Usage:
-```versscript
+```versscript norun
 import @lonidev:mathutils -as mu
 
 println(mu.clamp(15, 0, 10))   // 10

@@ -276,7 +276,7 @@ inline fs::path buildNative(const Module& m, const fs::path& compiler, bool& ok)
     if (stale) {
         std::cerr << "\033[36m[module]\033[0m building " << m.id() << " ..." << std::endl;
         std::string cmd = quoteArg(compiler.string()) + " " + quoteArg(m.entry.string()) +
-                          " -o " + quoteArg(exe.string());
+                          " -q -o " + quoteArg(exe.string());
         if (system(cmd) != 0) {
             std::cerr << "\033[1;31m[module]\033[0m " << m.id() << " failed to compile" << std::endl;
             return {};

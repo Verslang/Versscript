@@ -317,10 +317,14 @@ void Runtime::applyPermissionsFromSettings() {
     } else {
         std::istringstream iss(spec);
         std::string perm;
+        bool deny = false;
         while (iss >> perm) {
-            if (perm != "allow" && perm != "deny") {
-                permissions_.grant(perm);
-            }
+            while (!perm.empty() && (perm.back() == ',' || perm.back() == ';')) perm.pop_back();
+            if (perm.empty()) continue;
+            if (perm == "allow") { deny = false; continue; }
+            if (perm == "deny") { deny = true; continue; }
+            if (deny) permissions_.revoke(perm); else permissions_.grant(perm);
+            deny = false;
         }
     }
 }
@@ -2287,6 +2291,13 @@ void Runtime::registerDebugBuiltins() {
     }
     // instance(obj, Class) — alias of instanceof()
     if (auto io = globalEnv_->get("instanceof")) globalEnv_->define("instance", io);
+    // exit(code) - alias of sys.exit(code), as most scripts expect it globally
+    if (auto sysv = globalEnv_->get("sys")) {
+        if (sysv->type == ValueType::OBJECT) {
+            auto it = sysv->objectValue.find("exit");
+            if (it != sysv->objectValue.end() && !globalEnv_->has("exit")) globalEnv_->define("exit", it->second);
+        }
+    }
 
     // debug(a, b, ...) — print values with their location to stderr
     def("debug", [where](std::vector<ValuePtr> args) -> ValuePtr {

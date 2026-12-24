@@ -1,0 +1,24 @@
+# Section|slug|Title   (order of the docs site sidebar)
+Start|index|Introduction
+Start|install|Install
+Start|first-script|Your first script
+Start|cli|Command line
+Start|script-settings|Settings
+Language|syntax|Syntax and comments
+Language|variables|Variables and types
+Language|operators|Operators
+Language|control-flow|Control flow
+Language|functions|Functions and lambdas
+Language|classes|Classes
+Language|collections|Arrays, objects and maps
+Language|strings|Strings
+Language|errors|Errors
+Language|imports|Imports and modules
+Runtime|permissions|Permissions
+Runtime|debugging|Debugging
+Runtime|testing|Testing
+Runtime|builtins|Built-in functions
+Reference|MODULES|Module library
+Reference|SETTINGS|Configuration files
+Reference|LANGUAGE_REFERENCE|One-page reference
+Reference|limitations|Known limitations

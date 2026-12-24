@@ -4,44 +4,40 @@
 namespace versscript {
 
 void PermissionSystem::grant(const std::string& perm) {
+    denied_.erase(perm);
     granted_.insert(perm);
 }
 
 void PermissionSystem::revoke(const std::string& perm) {
     granted_.erase(perm);
+    denied_.insert(perm);
+}
+
+// The most specific rule wins: "allow file" + "deny file.delete" allows
+// file.read but not file.delete. Walk from the full name up to its parents.
+int PermissionSystem::decide(const std::string& perm) const {
+    std::string name = perm;
+    while (true) {
+        if (denied_.count(name)) return 0;
+        if (granted_.count(name)) return 1;
+        auto dot = name.rfind('.');
+        if (dot == std::string::npos) break;
+        name = name.substr(0, dot);
+    }
+    return granted_.count("*") ? 1 : 0;
 }
 
 void PermissionSystem::check(const std::string& perm) const {
     if (override_) return;
-    if (!granted_.count(perm)) {
-        auto dot = perm.find('.');
-        if (dot != std::string::npos) {
-            std::string parent = perm.substr(0, dot);
-            if (granted_.count(parent)) return;
-            auto dot2 = parent.find('.');
-            if (dot2 != std::string::npos) {
-                if (granted_.count(parent.substr(0, dot2))) return;
-            }
-        }
-        if (granted_.count("*")) return;
-        throw std::runtime_error("Permission denied: " + perm + 
-            "\nGrant with: <permissions: " + perm + ">");
+    if (!decide(perm)) {
+        throw std::runtime_error("Permission denied: " + perm +
+            "\nGrant with: Permissions { allow " + perm + " }");
     }
 }
 
 bool PermissionSystem::has(const std::string& perm) const {
     if (override_) return true;
-    if (granted_.count(perm) || granted_.count("*")) return true;
-    auto dot = perm.find('.');
-    if (dot != std::string::npos) {
-        std::string parent = perm.substr(0, dot);
-        if (granted_.count(parent)) return true;
-        auto dot2 = parent.find('.');
-        if (dot2 != std::string::npos) {
-            if (granted_.count(parent.substr(0, dot2))) return true;
-        }
-    }
-    return false;
+    return decide(perm) == 1;
 }
 
 void PermissionSystem::grantAll() {
@@ -50,6 +46,7 @@ void PermissionSystem::grantAll() {
 
 void PermissionSystem::denyAll() {
     granted_.clear();
+    denied_.clear();
 }
 
 std::unordered_set<std::string> PermissionSystem::listGranted() const {

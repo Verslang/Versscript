@@ -136,7 +136,7 @@ network {
 }
 
 # Permissions directive
-Permissions: file.read file.write net.http process.exec
+Permissions: file.read file.write net.http
 
 # Profile directive (applies a preset)
 profile:server
@@ -200,7 +200,7 @@ A JSON file that defines project metadata. Versscript extracts specific fields f
 
 ### Accessing in Scripts
 
-```versscript
+```versscript norun
 <settings: commentMode=javascript>
 
 println(project.name)        // "my-project"
@@ -296,7 +296,7 @@ Permissions control access to system resources. They can be set in `.vconf` or `
 
 ### In `.vconf`
 ```ini
-Permissions: file.read file.write net.http process.exec
+Permissions: file.read file.write net.http
 ```
 
 ### Permission Categories
@@ -305,15 +305,15 @@ Permissions: file.read file.write net.http process.exec
 |------------|-----------------|
 | `file.read` | Read files from disk |
 | `file.write` | Write files to disk |
+| `file.delete` | Delete files |
 | `file.execute` | Execute files |
-| `net.http` | HTTP requests |
-| `net.tcp` | TCP connections |
+| `net.http` | HTTP requests through `import http` |
+| `net.tcp.connect`, `net.tcp.listen`, `net.udp` | Sockets and servers |
 | `net.download` | Download files |
-| `process.exec` | Execute system commands |
-| `process.spawn` | Spawn child processes |
-| `window` | GUI windows and dialogs |
-| `clipboard` | System clipboard access |
-| `discord` | Discord API access |
+| `sys.clipboard.read`, `sys.clipboard.write` | System clipboard access |
+| `input.keyboard`, `input.mouse` | Reading and simulating input |
+
+Running programs (`shell`, `exec`, `system`) and loading DLLs (`cpp.load`) are not permission-checked; see [Permissions](permissions.md).
 
 ### Wildcards
 
@@ -369,10 +369,10 @@ performance {
 }
 
 # Permissions
-Permissions: file.read file.write net.http net.tcp process.exec window
+Permissions: file.read file.write net.http net.tcp
 ```
 
-```versscript
+```versscript norun
 // main.vs — Uses project settings + inline overrides
 <settings: devMode=true>
 
