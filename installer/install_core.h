@@ -22,6 +22,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cwctype>
 #include <filesystem>
@@ -29,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "payload.h"
 #include "product.h"
 
 #pragma comment(lib, "advapi32.lib")
@@ -91,9 +93,37 @@ inline bool RelaunchAsAdmin(const std::wstring& args = L"") {
 
 // The folder that holds build\<exe>: the setup's own folder, or its parent when
 // the setup sits in the repository's installer\ folder.
+// Folder an embedded payload was unpacked to; removed again when setup exits.
+inline fs::path& UnpackedDir() {
+    static fs::path dir;
+    return dir;
+}
+
+// Where the files to install come from, in this order:
+//   1. --source <dir> on the command line (the Qt wrapper passes it),
+//   2. a payload packed onto this exe (single-file setup): unpacked to %TEMP%,
+//   3. a repository checkout around the setup (build\<exe> nearby).
 inline std::wstring DetectSourceDir() {
-    fs::path start = fs::path(SelfPath()).parent_path(), dir = start;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        std::wstring src;
+        for (int i = 1; i + 1 < argc; ++i) if (std::wstring(argv[i]) == L"--source") src = argv[i + 1];
+        LocalFree(argv);
+        if (!src.empty()) return src;
+    }
     std::error_code ec;
+    if (UnpackedDir().empty() && pak::HasPrefix(SelfPath(), "payload/")) {
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        fs::path work = fs::path(tmp) / (std::wstring(P_NAME) + L"Setup-" + std::to_wstring(GetCurrentProcessId()));
+        fs::remove_all(work, ec);
+        if (pak::Extract(SelfPath(), "payload/", work)) {
+            UnpackedDir() = work;
+            std::atexit([] { std::error_code e; fs::remove_all(UnpackedDir(), e); });
+        }
+    }
+    if (!UnpackedDir().empty()) return UnpackedDir().wstring();
+    fs::path start = fs::path(SelfPath()).parent_path(), dir = start;
     for (int up = 0; up < 4; ++up, dir = dir.parent_path())   // installer\dist-qt\ is two levels down
         if (fs::exists(dir / L"build" / P_EXE, ec)) return dir.wstring();
     return start.wstring();

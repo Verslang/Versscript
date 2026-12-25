@@ -44,6 +44,8 @@ VERSSCRIPT_AI_CONTEXT.md
 #installer build artifacts
 installer/*.exe
 installer/*.cpp
+!installer/pack.cpp
+!installer/qtstub.cpp
 installer/*.zip
 installer/*.manifest
 installer/*.obj
@@ -71,3 +73,5 @@ versOS/
 installer/build-qt/
 installer/dist-qt/
 installer/build-qt.log
+installer/dist/
+installer/obj/

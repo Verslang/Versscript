@@ -239,7 +239,9 @@ private:
 
         std::error_code ec;
         bool haveBuild = inst::fs::exists(inst::fs::path(opts_.sourceDir) / L"build" / P_EXE, ec);
-        auto* src = label(haveBuild ? "Installing from " + Q(opts_.sourceDir)
+        bool packed = QApplication::arguments().contains("--source");
+        auto* src = label(packed ? "All files are included in this setup."
+                          : haveBuild ? "Installing from " + Q(opts_.sourceDir)
                                     : "No build found next to the setup program. Choose a release ZIP on the next page.",
                           haveBuild ? "hint" : "warn");
         v->addWidget(src);

@@ -44,4 +44,4 @@ build\verss.exe test tests\smoke
 
 ## Building the installer
 
-`installer\build-installer.bat` builds `VersscriptSetup.exe`. `--style qt` (the default when Qt 6 is installed) gives the Qt look, `--style classic` the original single-file Win32 one; both install the same files. See `installer\README.md`.
+`installer\build-installer.bat` builds a standalone `installer\dist\VersscriptSetup.exe` (one file with everything inside). `--style qt` (the default when Qt 6 is installed) gives the Qt look, `--style classic` the original single-file Win32 one; both install the same files. See `installer\README.md`.
