@@ -2,6 +2,8 @@
 
 Operating system information and shell execution. Also aliased as `system`.
 
+> **Permission:** `os.exec` needs `Permissions { allow process.exec }`.
+
 ```versscript
 import os
 ```

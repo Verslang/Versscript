@@ -6,6 +6,14 @@
 
 namespace versscript {
 
+// The DLL that the vtile runner compiled from the file's own verslang blocks.
+// cpp.load may load exactly this file without the `cpp` permission. It is set
+// from C++ (runVtile), never from a script, so scripts cannot widen it.
+inline std::string& vtileTrustedDll() {
+    static std::string path;
+    return path;
+}
+
 class PermissionSystem {
 public:
     PermissionSystem() = default;

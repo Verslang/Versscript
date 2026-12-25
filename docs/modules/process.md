@@ -2,6 +2,8 @@
 
 Process management — run commands and spawn processes.
 
+> **Permission:** `process.run`, `process.spawn` and `process.execCapture` need `Permissions { allow process.exec }`. So does the `mediaconvert` module, which runs ffmpeg through them.
+
 ```versscript
 import process
 ```

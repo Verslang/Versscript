@@ -157,6 +157,8 @@ var all = async.all([
 
 Shell command execution.
 
+> **Permission:** `shell.exec` and `shell.run` (also reachable as `exec`) need `Permissions { allow process.exec }`.
+
 ```versscript
 import shell
 

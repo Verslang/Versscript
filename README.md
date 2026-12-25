@@ -183,7 +183,7 @@ Versscript compiles to native executables, includes a full DAP-compatible debugg
 - **Fixed**: empty patterns in `split`, `replace`, `count` and templates used to loop forever and could use up all memory.
 - **Documentation**: a rewritten manual in [`docs/`](docs/index.md) where every example is run by `tools/doctest.ps1` (124 pass). Read it as a local site with `verss module docs:verss` (http://localhost:4412).
 - **Modules as commands**: `verss module author:name [args]` runs an installed module's `main`; `verss module list` shows them.
-- **Permissions fixed**: dotted names (`allow file.read`) no longer grant the whole parent, and `deny` works, also for a child of an allowed parent.
+- **Permissions fixed**: dotted names (`allow file.read`) no longer grant the whole parent, and `deny` works, also for a child of an allowed parent. Running programs (`process.exec`), the `http` client (`net.http`) and `cpp.load` (`cpp`) are now gated too.
 - **Strict mode**: `--strict` or `strictMode=true` makes assigning to an undeclared variable an error. `functions=immutable` is enforced.
 
 ---
@@ -3802,7 +3802,7 @@ Permissions {
 }
 ```
 
-Not gated: the global `http` object, `shell` / `exec` / `system` and `cpp.load`. Review scripts you did not write before running them. The full list of names is in [docs/permissions.md](docs/permissions.md).
+Running programs (`shell`, `exec`, `system`, `process`) needs `allow process.exec`, and loading a DLL with `cpp.load` needs `allow cpp`. The full list of names is in [docs/permissions.md](docs/permissions.md).
 
 Use `--dev` to bypass all restrictions during development.
 

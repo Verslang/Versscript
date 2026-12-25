@@ -49,22 +49,37 @@ blocked: file.delete
 | Name | Covers |
 |---|---|
 | `file.read`, `file.write`, `file.delete`, `file.execute` | the `file` module and file functions |
-| `net.http`, `net.http.head`, `net.download` | HTTP requests through `import http`, `download()` |
+| `net.http`, `net.http.head`, `net.download` | HTTP requests (`http.get/post/fetch`, `net.fetch`), `download()` |
+| `net` | all of the above plus `net.resolve` and the raw request helpers |
+| `process.exec` | running programs: `shell.exec/run` (also `exec`), `system`/`os.exec`, `process.run/spawn/execCapture`, `cpp.compile`, `cpp.codeblock` |
+| `cpp` | loading native DLLs with `cpp.load` |
 | `net.tcp.connect`, `net.tcp.listen`, `net.udp` | sockets, `import server` (listening) |
 | `input.keyboard`, `input.mouse`, `input.gamepad`, `input.hotkey` (+ `.simulate`) | reading and simulating input |
 | `sys.clipboard.read`, `sys.clipboard.write`, `sys.info.network` | clipboard, network information |
 | `memory.allocate` | raw memory blocks |
 
-## What is not gated (yet)
+## Running programs and native code
 
-Be aware of these limits when running scripts you did not write:
+Starting another program and loading a DLL are the most powerful things a script can do, so both need a grant:
 
-- The global `http` object (used without `import http`) does not check `net.http`.
-- `shell`, `exec` and `system` run programs **without** a permission check.
-- `cpp.load` loads native DLLs without a check (`allow cpp` is accepted but not required).
-- Everything else (math, strings, JSON, time, ...) needs no permission.
+```versscript
+try {
+    shell.exec("echo hi")
+} catch (e) {
+    println("blocked: " + contains(toString(e), "process.exec"))
+}
+Permissions { allow process.exec }
+println(trim(shell.exec("echo hi")))
+```
 
-A script that you do not trust should be reviewed before running it, permissions or not.
+```text
+blocked: true
+hi
+```
+
+A `.vtile` file may load its own compiled Verslang part (`VTILE_DLL`) without `allow cpp`; any other DLL needs it. Modules that call programs for you need the grant too, for example `mediaconvert` (it runs ffmpeg).
+
+Everything else (math, strings, JSON, time, ...) needs no permission. The helpers that show dialogs, play sounds or use the clipboard start fixed system commands internally and are not gated as `process.exec`.
 
 ## Ports
 

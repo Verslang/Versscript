@@ -2,6 +2,8 @@
 
 Compile, load, and call C++ code at runtime. Also generates C++ boilerplate.
 
+> **Permission:** `cpp.load` needs `Permissions { allow cpp }`; `cpp.compile` and `cpp.codeblock` run a compiler and need `allow process.exec`.
+
 ```versscript
 import cpp
 ```

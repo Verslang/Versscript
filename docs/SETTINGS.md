@@ -313,7 +313,10 @@ Permissions: file.read file.write net.http
 | `sys.clipboard.read`, `sys.clipboard.write` | System clipboard access |
 | `input.keyboard`, `input.mouse` | Reading and simulating input |
 
-Running programs (`shell`, `exec`, `system`) and loading DLLs (`cpp.load`) are not permission-checked; see [Permissions](permissions.md).
+| `process.exec` | Running programs (`shell`, `exec`, `system`, `process`) |
+| `cpp` | Loading native DLLs (`cpp.load`) |
+
+See [Permissions](permissions.md) for the full list.
 
 ### Wildcards
 

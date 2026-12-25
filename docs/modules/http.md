@@ -2,6 +2,8 @@
 
 HTTP client for making web requests. Uses PowerShell `Invoke-WebRequest` on Windows and `curl` on Linux/macOS.
 
+> **Permission:** `http.get`, `http.post` and `http.fetch` need `Permissions { allow net.http }` (or `allow net`).
+
 ```versscript
 import http
 ```

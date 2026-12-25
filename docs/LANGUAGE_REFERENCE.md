@@ -698,9 +698,10 @@ println("granted")
 § net.http, net.download, net.tcp.connect, net.tcp.listen, net.udp
 § input.keyboard, input.mouse, input.gamepad, input.hotkey
 § sys.clipboard.read, sys.clipboard.write, memory.allocate
+§ process.exec (running programs), cpp (loading DLLs)
 ```
 
-See [Permissions](permissions.md) for the full list and what is not gated.
+See [Permissions](permissions.md) for the full list.
 
 ---
 
@@ -1028,6 +1029,7 @@ js.codeblock("document.body.innerHTML = '<h1>Hello!</h1>';", "browser")
 ### C++ Codeblock
 ```versscript
 import cpp
+Permissions { allow process.exec }   // codeblock runs a compiler
 // Compile and run C++ code (requires g++ or clang++ in PATH)
 var output = cpp.codeblock("#include <iostream>\nint main() { std::cout << \"Hello from C++!\" << std::endl; return 0; }")
 println(output)

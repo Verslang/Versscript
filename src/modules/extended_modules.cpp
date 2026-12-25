@@ -53,6 +53,7 @@ static void defFn(ValuePtr mod, const std::string& name, NativeFunction fn) {
 }
 
 void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
+    Runtime* const permRt = runtime_;   // for permission checks in the lambdas below
 
 // ==================== 1. json module (handled by builtins registerJSON) ====================
 
@@ -141,7 +142,8 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     defFn(mod, "temp", [](std::vector<ValuePtr>) -> ValuePtr {
         return Value::makeString(std::filesystem::temp_directory_path().string());
     });
-    defFn(mod, "exec", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(mod, "exec", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (permRt) permRt->permissions().check("process.exec");
         if (args.empty()) return Value::makeString("");
         std::array<char, 4096> buf;
         std::string result;
@@ -195,11 +197,13 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
 // ==================== 4. process module ====================
 {
     auto mod = makeModule();
-    defFn(mod, "run", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(mod, "run", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (permRt) permRt->permissions().check("process.exec");
         if (args.empty()) return Value::makeInt(-1);
         return Value::makeInt(std::system(args[0]->toString().c_str()));
     });
-    defFn(mod, "spawn", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(mod, "spawn", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (permRt) permRt->permissions().check("process.exec");
         if (args.empty()) return Value::makeNull();
 #ifdef _WIN32
         std::string cmd = "start /b " + args[0]->toString();
@@ -212,7 +216,8 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     defFn(mod, "argv", [](std::vector<ValuePtr>) -> ValuePtr {
         return Value::makeArray(); // Script args not accessible here
     });
-    defFn(mod, "execCapture", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(mod, "execCapture", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (permRt) permRt->permissions().check("process.exec");
         if (args.empty()) return Value::makeNull();
         std::string cmd = args[0]->toString();
         std::array<char, 4096> buffer;
@@ -3999,7 +4004,8 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     
     // Shell module
     auto shell = makeModule();
-    defFn(shell, "exec", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(shell, "exec", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (permRt) permRt->permissions().check("process.exec");
         if (args.empty()) return Value::makeString("");
         std::array<char, 4096> buf; std::string result;
 #ifdef _WIN32
@@ -4018,7 +4024,8 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
         while (!result.empty() && (result.back() == '\n' || result.back() == '\r')) result.pop_back();
         return Value::makeString(result);
     });
-    defFn(shell, "run", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(shell, "run", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (permRt) permRt->permissions().check("process.exec");
         return Value::makeInt(std::system(args[0]->toString().c_str()));
     });
     env->define("shell", shell);
@@ -5628,7 +5635,8 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     auto mod = makeModule();
     
     // cpp.compile(source, output) - compile C++ source file
-    defFn(mod, "compile", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(mod, "compile", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (permRt) permRt->permissions().check("process.exec");
         if (args.size() < 2) return Value::makeBool(false);
         std::string source = args[0]->toString();
         std::string output = args[1]->toString();
@@ -5651,9 +5659,16 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     });
     
     // cpp.load(dllPath) - load a shared library
-    defFn(mod, "load", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(mod, "load", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
         if (args.empty()) return Value::makeNull();
         std::string path = args[0]->toString();
+        {   // a .vtile file may load its own compiled verslang part; anything else needs `cpp`
+            std::error_code tec;
+            const std::string& own = vtileTrustedDll();
+            bool isOwn = !own.empty() && std::filesystem::exists(path, tec) &&
+                         std::filesystem::equivalent(path, own, tec);
+            if (!isOwn && permRt) permRt->permissions().check("cpp");
+        }
 #ifdef _WIN32
         HMODULE lib = LoadLibraryA(path.c_str());
         if (!lib) {
@@ -5787,7 +5802,8 @@ void ModuleLoader::registerExtendedModules(std::shared_ptr<Environment> env) {
     });
     
     // cpp.codeblock(cppCode) - Compile and run C++ code using available compiler
-    defFn(mod, "codeblock", [](std::vector<ValuePtr> args) -> ValuePtr {
+    defFn(mod, "codeblock", [permRt](std::vector<ValuePtr> args) -> ValuePtr {
+        if (permRt) permRt->permissions().check("process.exec");
         if (args.empty()) return Value::makeNull();
         std::string code = args[0]->toString();
         std::string compilerFlags = args.size() > 1 ? args[1]->toString() : "";

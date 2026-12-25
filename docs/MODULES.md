@@ -62,6 +62,7 @@ import http
 ### Example
 ```versscript
 import http
+Permissions { allow net.http }
 
 var response = http.get("https://api.github.com/zen")
 println(response)
@@ -345,6 +346,7 @@ extern "C" {
 3. Compile and use:
 ```versscript
 import cpp
+Permissions { allow process.exec, cpp }   // compile runs a compiler, load loads a DLL
 
 var result = cpp.compile("mymodule.cpp", "mymodule.dll")
 if (result.success) {

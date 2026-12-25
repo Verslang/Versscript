@@ -2,6 +2,8 @@
 
 Network utilities — HTTP requests, file downloads, and network diagnostics.
 
+> **Permission:** every request needs a `net` permission (`net.http`, `net.download`, ...); `net.resolve` needs `allow net`.
+
 ```versscript
 import net
 ```

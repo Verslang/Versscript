@@ -1051,6 +1051,7 @@ static int runVtile(const std::string& path, bool devMode, bool debugMode,
             }
         }
         vmod::setEnv("VTILE_DLL", dll.string());     // scripts: cpp.load(env.get("VTILE_DLL"))
+        versscript::vtileTrustedDll() = dll.string();   // loading it needs no `cpp` permission
     }
     vmod::setEnv("VTILE_DIR", home.string());
     if (vsBlocks > 0) {

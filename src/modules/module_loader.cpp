@@ -695,11 +695,13 @@ void ModuleLoader::registerCryptoModule(std::shared_ptr<Environment> env) {
 
 // ==================== HTTP Module ====================
 void ModuleLoader::registerHttpModule(std::shared_ptr<Environment> env) {
+    auto rt = runtime_;   // http.* and net.resolve need net permissions
     auto http = Value::makeObject();
     
     // HTTP client stubs - real implementation would use sockets or libcurl
     http->objectValue["get"] = Value::makeNativeFunction("http.get",
-        [](std::vector<ValuePtr> args) -> ValuePtr {
+        [rt](std::vector<ValuePtr> args) -> ValuePtr {
+            if (rt) rt->permissions().check("net.http");
             if (args.empty()) return Value::makeNull();
             auto response = Value::makeObject();
             response->objectValue["url"] = Value::makeString(args[0]->toString());
@@ -731,7 +733,8 @@ void ModuleLoader::registerHttpModule(std::shared_ptr<Environment> env) {
         });
     
     http->objectValue["post"] = Value::makeNativeFunction("http.post",
-        [](std::vector<ValuePtr> args) -> ValuePtr {
+        [rt](std::vector<ValuePtr> args) -> ValuePtr {
+            if (rt) rt->permissions().check("net.http");
             if (args.size() < 2) return Value::makeNull();
             auto response = Value::makeObject();
             response->objectValue["url"] = Value::makeString(args[0]->toString());
@@ -741,7 +744,8 @@ void ModuleLoader::registerHttpModule(std::shared_ptr<Environment> env) {
         });
     
     http->objectValue["fetch"] = Value::makeNativeFunction("http.fetch",
-        [](std::vector<ValuePtr> args) -> ValuePtr {
+        [rt](std::vector<ValuePtr> args) -> ValuePtr {
+            if (rt) rt->permissions().check("net.http");
             // Flexible fetch API
             if (args.empty()) return Value::makeNull();
             auto response = Value::makeObject();
@@ -757,7 +761,8 @@ void ModuleLoader::registerHttpModule(std::shared_ptr<Environment> env) {
     // Also register net namespace
     auto net = Value::makeObject();
     net->objectValue["resolve"] = Value::makeNativeFunction("net.resolve",
-        [](std::vector<ValuePtr> args) -> ValuePtr {
+        [rt](std::vector<ValuePtr> args) -> ValuePtr {
+            if (rt) rt->permissions().check("net");
             return Value::makeString(args[0]->toString());
         });
     net->objectValue["isIPv4"] = Value::makeNativeFunction("net.isIPv4",
