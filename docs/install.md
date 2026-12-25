@@ -11,9 +11,9 @@ Run `VersscriptSetup.exe`. It asks for administrator rights once and installs to
 | `modules\@docs\verss\` | this documentation site |
 | `modules\@docs\vtile\` | the vtile documentation site |
 | `examples\` | example scripts |
-| `tests\smoke\` | the smoke tests |
+| `tests\smoke\` | the smoke tests (`verss test`) |
 
-Options in the installer add `bin` to `PATH`, open `.vs` and `.verss` files with Versscript, and create Start menu and desktop shortcuts to the REPL. Open a new terminal afterwards and check:
+Options in the installer add `bin` to `PATH`, open `.vs` and `.verss` files with Versscript, and create Start menu entries (the REPL and this documentation site) and a desktop shortcut. Open a new terminal afterwards and check:
 
 ```text norun
 > verss --version
@@ -41,3 +41,7 @@ build\verss.exe test tests\smoke
 ## Using vtile files
 
 `.vtile` files mix Versscript with Verslang. Their Verslang parts are compiled by `verslang`, so install Verslang too (or have `verslang.exe` on `PATH`). See the vtile documentation (`vtile module docs:vtile`).
+
+## Building the installer
+
+`installer\build-installer.bat` builds `VersscriptSetup.exe`. `--style qt` (the default when Qt 6 is installed) gives the Qt look, `--style classic` the original single-file Win32 one; both install the same files. See `installer\README.md`.

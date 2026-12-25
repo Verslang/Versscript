@@ -66,3 +66,8 @@ versOS/
 
 # VSIX packages
 *.vsix
+
+# Qt installer build output
+installer/build-qt/
+installer/dist-qt/
+installer/build-qt.log
